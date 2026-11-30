@@ -193,6 +193,8 @@ class TimelapsJob(Base):
     # 不可用 image_count/fps 推算——image_count 是「可用的來源照片張數」，
     # Spark 依 target_duration_secs 抽樣，實測兩者差 2～6 倍且倍率不固定。
     video_duration_secs = Column(Float, nullable=True)
+    # 建立時送給相機端縮時端點的參數（JSON 字串），失敗後重試照原樣再送。舊資料為 NULL。
+    params = Column(Text, nullable=True)
 
     # 切日條件 collect_timelapse_secs 用 COALESCE(completed_at, created_at) 過濾，
     # 普通單欄索引吃不到，要用函式（expression）索引。目前表只有 22 列，感覺不到

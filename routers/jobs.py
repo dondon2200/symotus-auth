@@ -1,21 +1,24 @@
+import json as _json
 import secrets
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse, StreamingResponse
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 from datetime import datetime, timezone
 from typing import Optional
 from pydantic import BaseModel, Field, field_validator
 
 from database import get_db
-from models import User, TimelapsJob
+from models import User, TimelapsJob, CameraAccess
 from auth import (get_current_user, create_gdrive_oauth_ticket, decode_gdrive_oauth_ticket,
                   create_video_ticket, decode_video_ticket,
                   create_video_share_ticket, decode_video_share_ticket)
 from schemas import UtcDatetime, utc_iso
 from services.job_notifier import schedule_job_notification
 from role_policies import role_allows
+from policies import level_allows
 
 router = APIRouter(prefix="/jobs", tags=["timelapse_jobs"])
 
@@ -28,11 +31,37 @@ def _can_view_all(current_user: User, db: Session) -> bool:
             or role_allows(db, "jobs.view_all", current_user))
 
 
+def _shared_camera_ids(current_user: User, db: Session) -> list[int]:
+    """這個人看得到影片的相機：camera_access 裡有列、而且等級夠下載縮時影片（photos.download）。
+    自己配對的列（granted_by 是自己）視同擁有者，不看等級。
+
+    2026-11-30（R-018）：任務頁改以相機為中心後，客戶（被分享的一方）每月要拿影片做報告，
+    但影片是擁有者或管理員做的——只看「誰建立」的話客戶永遠看不到。等級門檻沿用
+    routers/cameras.py 對 timelapse-jobs 清單的規則：僅預覽觀看（stream_only）不能下載，所以也不列出。"""
+    rows = db.query(CameraAccess).filter(CameraAccess.user_id == current_user.id).all()
+    return [a.camera_id for a in rows
+            if a.granted_by == current_user.id or level_allows(db, "photos.download", a.permission_level)]
+
+
+def _can_read_job(current_user: User, db: Session, job) -> bool:
+    """單筆的讀取權（分享連結用）：看得到全部的人、建立者、或該相機的被分享者。"""
+    if _can_view_all(current_user, db) or job.user_id == current_user.id:
+        return True
+    cam_id = getattr(job, "camera_id", None)
+    return cam_id is not None and cam_id in _shared_camera_ids(current_user, db)
+
+
 def _scope_for_read(query, model, current_user: User):
-    """讀路徑（列表／單筆／分享）的可見範圍：admin 或 jobs_view_all 看全部，其他只看自己的。
-    改、刪、續傳不走這裡——用 _scope_to_user，旗標不放寬寫入。"""
-    if _can_view_all(current_user, query.session):
+    """讀路徑（列表／單筆／分享）的可見範圍：admin 或 jobs_view_all 看全部；其他人看自己建立的，
+    加上自己有權限的相機上、別人做的影片（只有相機任務有 camera_id，Google Drive 任務維持只看自己的）。
+    改、刪、續傳不走這裡——用 _scope_to_user，讀得到不代表能動。"""
+    db = query.session
+    if _can_view_all(current_user, db):
         return query
+    if model is TimelapsJob:
+        cam_ids = _shared_camera_ids(current_user, db)
+        if cam_ids:
+            return query.filter(or_(model.user_id == current_user.id, model.camera_id.in_(cam_ids)))
     return query.filter(model.user_id == current_user.id)
 
 
@@ -59,6 +88,9 @@ class JobCreate(BaseModel):
     end_date: Optional[str] = None
     fps: Optional[int] = None
     resolution: Optional[str] = None
+    # 送給相機端縮時端點的原始參數（長度、AI 選項、16:9 副本）。失敗後「重試」要照原樣再送一次，
+    # 而 Spark 的狀態回應不帶這些，所以建立時存一份（2026-11-30，R-018）。
+    params: Optional[dict] = None
 
 class JobUpdate(BaseModel):
     status: Optional[str] = None
@@ -84,6 +116,20 @@ class JobResponse(BaseModel):
     # 不是資料表欄位，由 _attach_owner_names() 在回應前掛上去。
     owner_id: Optional[int] = None
     owner_name: Optional[str] = None
+    # 建立時送出的參數（給「重試」用）；2026-11-30 前建立的任務是 None。
+    params: Optional[dict] = None
+
+    @field_validator("params", mode="before")
+    @classmethod
+    def _params_from_text(cls, v):
+        # 資料表存 JSON 字串；壞掉的內容當作沒有，不要讓整個列表 500。
+        if v is None or isinstance(v, dict):
+            return v
+        try:
+            parsed = _json.loads(v)
+        except (TypeError, ValueError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
 
     class Config:
         from_attributes = True
@@ -125,6 +171,7 @@ def create_job(
         end_date=body.end_date,
         fps=body.fps,
         resolution=body.resolution,
+        params=_json.dumps(body.params, ensure_ascii=False) if body.params else None,
     )
     db.add(job)
     db.commit()
@@ -1439,7 +1486,7 @@ def create_video_share(
     if not found:
         raise HTTPException(404, "找不到可分享的影片（任務不存在或尚未完成）")
     _, title, job = found
-    if not _can_view_all(current_user, db) and job.user_id != current_user.id:
+    if not _can_read_job(current_user, db, job):
         raise HTTPException(404, "找不到可分享的影片（任務不存在或尚未完成）")
     token, exp = create_video_share_ticket(body.kind, body.job_id, days)
     return {

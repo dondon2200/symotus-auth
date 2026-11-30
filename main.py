@@ -52,6 +52,7 @@ async def startup():
                     ("processing_time_secs", "TEXT"),
                     ("completed_at", "TIMESTAMP"),
                     ("video_duration_secs", "DOUBLE PRECISION"),
+                    ("params", "TEXT"),
                 ]:
                     try:
                         conn.execute(text(f"ALTER TABLE timelapse_jobs ADD COLUMN IF NOT EXISTS {col} {typ}"))
