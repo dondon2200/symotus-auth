@@ -127,3 +127,61 @@ def test_mode_cached_but_invalidated_on_set(env):
     assert ps.get_engine_mode() == "legacy"   # 30 秒快取
     ps.invalidate()
     assert ps.get_engine_mode() == "shadow"
+
+
+def test_failed_write_keeps_hits_and_retries(env, monkeypatch):
+    """寫入失敗：不丟例外、不留列；次數保留，下次同一時間點重試成功且 hits == 2。"""
+    factory = ps.session_factory
+    state = {"fail": True}
+
+    def flaky():
+        s = factory()
+        orig = s.commit
+
+        def commit():
+            if state["fail"]:
+                state["fail"] = False
+                raise RuntimeError("commit 壞了")
+            return orig()
+        s.commit = commit
+        return s
+
+    monkeypatch.setattr(ps, "session_factory", flaky)
+    _shadow(env["s"])
+    compare(env["stranger"].id, "view", CAM, True, now=5000.0)   # 不應丟例外
+    assert _diffs(env["s"]) == []
+    compare(env["stranger"].id, "view", CAM, True, now=5000.0)
+    [d] = _diffs(env["s"])
+    assert d.hits == 2
+
+
+def test_old_throttle_keys_pruned(env, monkeypatch):
+    import permissions.shadow as sh
+    monkeypatch.setattr(sh, "MAX_THROTTLE_KEYS", 3)
+    _shadow(env["s"])
+    with sh._lock:
+        for i in range(5):
+            k = (900 + i, 1, "view", "allow", "deny")
+            sh._last_written[k] = 0.0
+            sh._pending[k] = 2
+    compare(env["stranger"].id, "view", CAM, True, now=10_000.0)
+    assert not any(k[0] >= 900 for k in sh._last_written)
+    assert not any(k[0] >= 900 for k in sh._pending)
+    assert (env["stranger"].id, CAM, "view", "allow", "deny") in sh._last_written
+
+
+def test_404_counts_as_legacy_deny(env):
+    _shadow(env["s"])
+    with pytest.raises(HTTPException):
+        with shadow_gate(env["owner"], "settings", CAM):
+            raise HTTPException(404, "找不到")
+    [d] = _diffs(env["s"])
+    assert (d.legacy_result, d.new_result) == ("deny", "allow")
+
+
+def test_mode_falls_back_to_legacy_when_factory_raises(env, monkeypatch):
+    def boom():
+        raise RuntimeError("連不上")
+    monkeypatch.setattr(ps, "session_factory", boom)
+    ps.invalidate()
+    assert ps.get_engine_mode() == "legacy"

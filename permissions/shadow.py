@@ -10,7 +10,7 @@ import logging
 import threading
 import time
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import HTTPException
@@ -22,6 +22,7 @@ from permissions.engine import can, can_org
 logger = logging.getLogger(__name__)
 
 THROTTLE_SECONDS = 3600
+MAX_THROTTLE_KEYS = 5000
 _lock = threading.Lock()
 _last_written: dict = {}
 _pending: dict = {}
@@ -64,12 +65,15 @@ def compare(user_id: int, action: str, camera_id: Optional[int], legacy_allowed:
 def _record(s, user_id, camera_id, action, path, legacy_result, new_result, reason, now) -> None:
     key = (user_id, camera_id, action, legacy_result, new_result)
     with _lock:
+        if len(_last_written) > MAX_THROTTLE_KEYS:  # 清掉過期紀錄，避免記憶體無限成長
+            for k in [k for k, v in _last_written.items() if now - v >= THROTTLE_SECONDS]:
+                del _last_written[k]
+                _pending.pop(k, None)
         if now - _last_written.get(key, float("-inf")) < THROTTLE_SECONDS:
             _pending[key] = _pending.get(key, 0) + 1
             return
         hits = 1 + _pending.pop(key, 0)
-        _last_written[key] = now
-    ts = datetime.utcfromtimestamp(now)
+    ts = datetime.fromtimestamp(now, timezone.utc).replace(tzinfo=None)
     row = s.query(PermissionDiff).filter_by(
         user_id=user_id, camera_id=camera_id, action=action,
         legacy_result=legacy_result, new_result=new_result).first()
@@ -80,7 +84,14 @@ def _record(s, user_id, camera_id, action, path, legacy_result, new_result, reas
     else:
         row.hits += hits
         row.last_seen_at, row.reason, row.path = ts, reason, (path or "")[:300]
-    s.commit()
+    try:
+        s.commit()
+    except Exception:
+        with _lock:  # 寫入失敗：次數放回去，下次重試
+            _pending[key] = _pending.get(key, 0) + hits
+        raise
+    with _lock:
+        _last_written[key] = now
 
 
 @contextmanager
@@ -89,11 +100,12 @@ def shadow_gate(user: User, action: str, camera_id: Optional[int] = None, *,
     if perm_settings.get_engine_mode() != "shadow":
         yield
         return
+    uid = user.id  # 先取出，避免區塊結束後才觸發 lazy refresh
     try:
         yield
     except HTTPException as e:
         if e.status_code in (403, 404):
-            compare(user.id, action, camera_id, False, path=path, target_org_id=target_org_id)
+            compare(uid, action, camera_id, False, path=path, target_org_id=target_org_id)
         raise
     else:
-        compare(user.id, action, camera_id, True, path=path, target_org_id=target_org_id)
+        compare(uid, action, camera_id, True, path=path, target_org_id=target_org_id)

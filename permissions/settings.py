@@ -11,14 +11,32 @@ import time
 from sqlalchemy.orm import Session
 
 from config import settings
-from database import SessionLocal
 from models import PermissionSetting
 
 ENGINE_KEY = "engine_mode"
 ENGINE_MODES = ("legacy", "shadow")
 CACHE_TTL = 30
 
-session_factory = SessionLocal  # 測試會替換
+_dedicated = None
+
+
+def _default_factory():
+    """專用小連線池，只給影子比對與模式讀取用。
+
+    與請求的連線池分開，影子工作就不會搶光或卡死請求的連線；
+    pool_timeout 0.5 秒限制最壞情況的等待；池子只開 2 條，因為容器接近記憶體上限。
+    """
+    global _dedicated
+    if _dedicated is None:
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        eng = create_engine(settings.DATABASE_URL, pool_size=2, max_overflow=0,
+                            pool_timeout=0.5, pool_pre_ping=True)
+        _dedicated = sessionmaker(bind=eng, autocommit=False, autoflush=False)
+    return _dedicated()
+
+
+session_factory = _default_factory  # 測試會替換成 sessionmaker；呼叫方式都是 session_factory()
 _cache: dict = {"at": 0.0, "value": None}
 
 
