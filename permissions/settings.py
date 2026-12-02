@@ -1,0 +1,59 @@
+"""組織制權限的模式開關（規格 §6；實作調整 1、2）。
+
+存在 permission_settings 表，改了 30 秒內生效，不必重新部署；環境變數 PERMISSION_ENGINE 只是預設值。
+本子專案只開放 legacy／shadow，new 在子專案 3 開放。
+
+讀取用獨立 session（session_factory），不碰請求本身的 session：
+請求的交易若因這裡的查詢失敗而進入 aborted 狀態，會連帶弄壞那個請求。
+"""
+import time
+
+from sqlalchemy.orm import Session
+
+from config import settings
+from database import SessionLocal
+from models import PermissionSetting
+
+ENGINE_KEY = "engine_mode"
+ENGINE_MODES = ("legacy", "shadow")
+CACHE_TTL = 30
+
+session_factory = SessionLocal  # 測試會替換
+_cache: dict = {"at": 0.0, "value": None}
+
+
+def _default() -> str:
+    v = (settings.PERMISSION_ENGINE or "legacy").strip()
+    return v if v in ENGINE_MODES else "legacy"
+
+
+def get_engine_mode() -> str:
+    now = time.time()
+    if _cache["value"] is not None and now - _cache["at"] <= CACHE_TTL:
+        return _cache["value"]
+    value = _default()
+    try:
+        with session_factory() as s:
+            row = s.get(PermissionSetting, ENGINE_KEY)
+            if row is not None and row.value in ENGINE_MODES:
+                value = row.value
+    except Exception:
+        pass  # 讀不到就用預設值（legacy＝影子比對不跑，最安全）
+    _cache["value"], _cache["at"] = value, now
+    return value
+
+
+def set_engine_mode(db: Session, mode: str, by=None) -> None:
+    if mode not in ENGINE_MODES:
+        raise ValueError(f"模式只能是 {'／'.join(ENGINE_MODES)}（new 在子專案 3 開放）")
+    row = db.get(PermissionSetting, ENGINE_KEY)
+    if row is None:
+        db.add(PermissionSetting(key=ENGINE_KEY, value=mode, updated_by=by))
+    else:
+        row.value, row.updated_by = mode, by
+    db.commit()
+    invalidate()
+
+
+def invalidate() -> None:
+    _cache["value"], _cache["at"] = None, 0.0
