@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from models import Base, User, CameraInvitation, CameraAccess, AuditLog, FeaturePolicy
+from models import RolePolicy, Base, User, CameraInvitation, CameraAccess, AuditLog, FeaturePolicy
 from policies import invalidate_cache
 from routers.invitations import CreateInvitationBody, create_invitation, accept_invitation
 
@@ -18,7 +18,7 @@ def db():
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine, tables=[
         User.__table__, CameraInvitation.__table__, CameraAccess.__table__,
-        AuditLog.__table__, FeaturePolicy.__table__,
+        AuditLog.__table__, FeaturePolicy.__table__, RolePolicy.__table__,
     ])
     invalidate_cache()
     s = sessionmaker(bind=engine)()
@@ -74,6 +74,12 @@ def _create_invitation(db, inviter, camera_id=7, level="photos_stream", invitee_
         camera_id=camera_id, camera_name=f"cam{camera_id}",
         permission_level=level, **kw
     )
+    # 子專案 1：發連結者須持有此相機；測試情境是「自己配對的相機」，沒有授權列就補一筆自我授權
+    if inviter.role != "symotus_admin" and not db.query(CameraAccess).filter_by(
+            camera_id=camera_id, user_id=inviter.id).first():
+        db.add(CameraAccess(camera_id=camera_id, user_id=inviter.id, granted_by=inviter.id,
+                            permission_level="full", invitation_id=0))
+        db.commit()
     return create_invitation(body, db=db, current_user=inviter)
 
 

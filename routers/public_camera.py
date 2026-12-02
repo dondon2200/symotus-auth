@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from database import get_db
 from models import User, CameraInvitation
 from routers.cameras import get_camera_backend_token, _get_admin_camera_token, CAMERA_BACKEND_URL
+from share_guard import shareable_level
 from services.billing_v2 import locked_camera_ids
 
 import hmac as _hmac, hashlib as _hashlib, time as _time
@@ -96,7 +97,8 @@ async def _get_public_cam(token: str, db: Session):
         CameraInvitation.token == token,
         CameraInvitation.is_public == True,
     ).first()
-    if not inv:
+    # 已撤銷的連結：撤銷只改 status 不刪列，修補前這裡沒檢查 → 撤銷後公開頁照樣能看
+    if not inv or inv.status == "revoked":
         raise HTTPException(404, "連結無效")
     if inv.expires_at and inv.expires_at < datetime.utcnow():
         raise HTTPException(410, "連結已過期")
@@ -107,6 +109,10 @@ async def _get_public_cam(token: str, db: Session):
     granter = db.query(User).filter(User.id == inv.inviter_id).first()
     if not granter:
         raise HTTPException(500, "找不到分享者")
+    # 子專案 1：下面一律用 admin token 取圖，所以分享者本人必須仍有這台相機的分享資格，
+    # 否則對任意 camera_id 建出的公開連結會讓匿名者看到別人的相機。對外一律回「連結無效」。
+    if shareable_level(db, granter, inv.camera_id) is None:
+        raise HTTPException(404, "連結無效")
 
     # NAS 相簿根目錄由 Camera Backend 依「呼叫者帳號的 NAS home」決定，不看 camera_id：
     # 用分享者 token 會拿到該帳號的雜項資料夾（例：james → /homes/james/ipcam），

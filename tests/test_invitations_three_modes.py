@@ -4,7 +4,7 @@ from fastapi import HTTPException
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from models import Base, User, CameraInvitation, CameraAccess, AuditLog, FeaturePolicy
+from models import RolePolicy, Base, User, CameraInvitation, CameraAccess, AuditLog, FeaturePolicy
 from policies import invalidate_cache
 from routers.invitations import (
     CreateInvitationBody, create_invitation, accept_invitation, cancel_invitation,
@@ -16,7 +16,7 @@ def db():
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine, tables=[
         User.__table__, CameraInvitation.__table__, CameraAccess.__table__,
-        AuditLog.__table__, FeaturePolicy.__table__,  # D4 再分享會查 camera.share 政策
+        AuditLog.__table__, FeaturePolicy.__table__, RolePolicy.__table__,  # D4 再分享會查 camera.share 政策
     ])
     invalidate_cache()  # 政策表為空 → level_allows 走 FEATURE_DEFAULTS fallback
     s = sessionmaker(bind=engine)()
@@ -29,6 +29,9 @@ def db():
 def owner(db):
     u = User(id=1, username="owner", email="owner@x.com", role="reseller")
     db.add(u); db.commit()
+    db.add(CameraAccess(camera_id=7, user_id=u.id, granted_by=u.id, permission_level="full",
+                        invitation_id=0))  # 子專案 1：發連結者須持有此相機（自我授權列）
+    db.commit()
     return u
 
 
@@ -100,7 +103,7 @@ def test_revoke_only_kills_own_grants(db, owner, guest):
     accept_invitation(preview_inv["token"], db=db, current_user=other)
     cancel_invitation(preview_inv["id"], db=db, current_user=owner)
     remaining = db.query(CameraAccess).filter_by(camera_id=7).all()
-    assert [a.user_id for a in remaining] == [guest.id]
+    assert sorted(a.user_id for a in remaining) == [owner.id, guest.id]  # owner 的自我授權列不受影響
 
 
 def test_revoke_legacy_rows_by_level(db, owner, guest):
@@ -110,7 +113,8 @@ def test_revoke_legacy_rows_by_level(db, owner, guest):
                         permission_level="stream_only", invitation_id=None))
     db.commit()
     cancel_invitation(inv["id"], db=db, current_user=owner)
-    assert db.query(CameraAccess).filter_by(camera_id=7).count() == 0
+    assert db.query(CameraAccess).filter_by(camera_id=7, user_id=guest.id).count() == 0
+    assert db.query(CameraAccess).filter_by(camera_id=7, user_id=owner.id).count() == 1  # 自我授權列保留
 
 
 def test_revoke_spares_self_paired_rows(db, owner, guest):
@@ -118,8 +122,9 @@ def test_revoke_spares_self_paired_rows(db, owner, guest):
     即使相機與等級都與被撤銷的連結相同，也不得被 NULL fallback 誤刪。"""
     inv = _create(db, owner, "stream_only")
     accept_invitation(inv["token"], db=db, current_user=guest)
-    db.add(CameraAccess(camera_id=7, user_id=owner.id, granted_by=owner.id,
-                        permission_level="stream_only", invitation_id=None))
+    # 把 fixture 的自我授權列改成「與連結同等級、invitation_id=NULL」的最危險形態
+    db.query(CameraAccess).filter_by(camera_id=7, user_id=owner.id).update(
+        {"permission_level": "stream_only", "invitation_id": None})
     db.commit()
     cancel_invitation(inv["id"], db=db, current_user=owner)
     remaining = db.query(CameraAccess).filter_by(camera_id=7).all()
@@ -169,4 +174,4 @@ def test_end_user_can_cancel_own_link_but_not_others(db, owner, guest):
     # 發連結的 end_user 本人可撤，且由此連結建立的授權被移除
     cancel_invitation(inv["id"], db=db, current_user=guest)
     remaining = db.query(CameraAccess).filter_by(camera_id=7).all()
-    assert [a.user_id for a in remaining] == [guest.id]  # 只剩 guest 自己的 full grant
+    assert sorted(a.user_id for a in remaining) == [owner.id, guest.id]  # owner 自我授權列＋guest 的 full grant

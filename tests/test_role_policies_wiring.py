@@ -157,15 +157,20 @@ class _Access:
 
 
 def test_assert_can_share():
-    invitations_mod._assert_can_share(Db(), U("reseller"), 7)                                  # 預設放行
+    # 子專案 1（2026-12-02）：角色政策只管「自己配對的相機」，不再無條件放行；沒有授權列一律擋
     with pytest.raises(HTTPException):
-        invitations_mod._assert_can_share(Db(), U("end_user"), 7)                               # 無授權
-    invitations_mod._assert_can_share(Db(access=_Access(99, "full")), U("end_user"), 7)        # 被分享 full 照舊可再分享
+        invitations_mod._assert_can_share(Db(), U("reseller"), 7, "stream_only")                # 無授權列
+    invitations_mod._assert_can_share(Db(access=_Access(1, "full")), U("reseller"), 7, "full")  # 自我授權列
+    with pytest.raises(HTTPException):
+        invitations_mod._assert_can_share(Db(), U("end_user"), 7, "stream_only")                # 無授權
+    invitations_mod._assert_can_share(Db(access=_Access(99, "full")), U("end_user"), 7, "full")  # 被分享 full 照舊可再分享
     invalidate_role_cache()
     with pytest.raises(HTTPException):
-        invitations_mod._assert_can_share(Db([Row("camera.share.own", "reseller", False)]), U("reseller"), 7)
+        invitations_mod._assert_can_share(
+            Db([Row("camera.share.own", "reseller", False)], access=_Access(1, "full")), U("reseller"), 7, "stream_only")
     invalidate_role_cache()
-    invitations_mod._assert_can_share(Db([Row("camera.share.own", "end_user", True)]), U("end_user"), 7)
+    invitations_mod._assert_can_share(
+        Db([Row("camera.share.own", "end_user", True)], access=_Access(1, "full")), U("end_user"), 7, "stream_only")
 
 
 # ── account.grant_access ───────────────────────────────────────

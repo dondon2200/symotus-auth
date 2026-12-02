@@ -17,7 +17,7 @@ from services.billing_v2 import assert_camera_unlocked
 from auth import (get_current_user, require_role, hash_password,
                   create_access_token, create_refresh_token)
 from audit import log_action
-from policies import level_allows
+from share_guard import assert_can_share, level_within, shareable_level
 from role_policies import role_allows
 from config import settings
 from schemas import utc_iso
@@ -26,19 +26,18 @@ from routers.auth import get_camera_token, _rate_limit
 router = APIRouter(prefix="/invitations", tags=["invitations"])
 
 
-def _assert_can_share(db: Session, current_user: User, camera_id: int) -> None:
-    """分享閘：角色政策 camera.share.own（預設 reseller／admin）放行；
-    否則（D4）須持有此相機的「真分享」授權（granted_by 非本人）且等級允許 camera.share。
-    放行後的歸屬檢查在呼叫端維持原樣，預設下行為與 2026-11-04 前完全相同。"""
-    if role_allows(db, "camera.share.own", current_user):
-        return
-    access = db.query(CameraAccess).filter(
-        CameraAccess.user_id == current_user.id,
-        CameraAccess.camera_id == camera_id,
-    ).first()
-    if not (access and access.granted_by != current_user.id
-            and level_allows(db, "camera.share", access.permission_level)):
-        raise HTTPException(403, "需要此相機的「全功能管理」授權才能分享")
+def _assert_can_share(db: Session, current_user: User, camera_id: int, level: str) -> None:
+    """分享閘：一律交給 share_guard（子專案 1 緊急修補）。
+    修補前角色政策 camera.share.own 會直接放行，不看歸屬與等級——reseller 可對任意相機發連結。"""
+    assert_can_share(db, current_user, camera_id, level)
+
+
+def _assert_inviter_still_can_share(db: Session, inv: CameraInvitation) -> None:
+    """接受／註冊當下重新驗證發連結者：修補前建立的連結、或發連結者事後被撤銷、降級，都在這裡擋下。"""
+    inviter = db.query(User).filter(User.id == inv.inviter_id).first()
+    ceiling = shareable_level(db, inviter, inv.camera_id)
+    if ceiling is None or not level_within(inv.permission_level, ceiling):
+        raise HTTPException(403, "分享者已沒有此相機的分享資格，連結無法使用，請聯絡分享者")
 
 
 def _scope_cancel(q, db: Session, current_user: User):
@@ -128,7 +127,7 @@ def create_invitation(
     # 計費 v2：鎖定相機不可建立分享（admin 例外）
     assert_camera_unlocked(db, current_user, body.camera_id)
 
-    _assert_can_share(db, current_user, body.camera_id)
+    _assert_can_share(db, current_user, body.camera_id, body.permission_level)
 
     # 防重複：同相機同模式已有仍有效的連結（pending/accepted 皆算，連結可重複接受）→ 回傳現有連結
     existing_inv = db.query(CameraInvitation).filter(
@@ -264,6 +263,10 @@ def accept_invitation(
         raise HTTPException(403, "此邀請連結限定特定 Email 使用")
     # 計費 v2：鎖定相機的邀請不可接受
     assert_camera_unlocked(db, current_user, inv.camera_id)
+    # 子專案 1：不可接受自己發的連結（否則得到 granted_by==自己 的擁有者列）；並重新驗證分享者資格
+    if inv.inviter_id == current_user.id:
+        raise HTTPException(400, "不能接受自己建立的分享連結")
+    _assert_inviter_still_can_share(db, inv)
 
     # 若已有此相機的 camera_access：定案②以最新接受為準（可升可降），同步更新來源連結與分享者
     existing = db.query(CameraAccess).filter(
@@ -402,6 +405,7 @@ async def signup_via_invitation(
         raise HTTPException(403, "此邀請連結限定特定 Email 使用")
     if (inv.signup_count or 0) >= _signup_limit(inv):
         raise HTTPException(400, "此連結的建帳名額已用完，請聯絡分享者")
+    _assert_inviter_still_can_share(db, inv)
 
     uname = (body.username or "").strip()
 

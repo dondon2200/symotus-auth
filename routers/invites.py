@@ -9,6 +9,7 @@ from schemas import InviteCreate, InviteResponse, InvitePreview
 from auth import get_current_user
 from role_policies import require_feature, role_allows
 from config import settings
+from share_guard import assert_can_share
 
 router = APIRouter(prefix="/invites", tags=["invites"])
 
@@ -26,6 +27,11 @@ def create_invite(
         intended_role = "reseller"
     elif body.intended_role not in ("end_user", None, ""):
         raise HTTPException(400, "intended_role 僅能是 end_user 或 reseller")
+
+    # 子專案 1：邀請夾帶的相機必須是發邀請者能分享的（接受後會建立 granted_by=發邀請者 的授權列；
+    # 修補前可填任意 camera_id）。等級以 camera_access 欄位預設 photos_stream 為準。
+    for cam_id in body.camera_ids or []:
+        assert_can_share(db, current_user, cam_id, "photos_stream")
 
     invite = InviteToken(
         reseller_id=current_user.id,

@@ -6,7 +6,7 @@ from pydantic import ValidationError
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from models import (
+from models import (RolePolicy, 
     Base, User, CameraInvitation, CameraAccess, AuditLog, FeaturePolicy, RefreshToken,
 )
 from policies import invalidate_cache
@@ -17,7 +17,7 @@ def db():
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine, tables=[
         User.__table__, CameraInvitation.__table__, CameraAccess.__table__,
-        AuditLog.__table__, FeaturePolicy.__table__, RefreshToken.__table__,
+        AuditLog.__table__, FeaturePolicy.__table__, RolePolicy.__table__, RefreshToken.__table__,
     ])
     invalidate_cache()   # 政策表為空 → level_allows 走 FEATURE_DEFAULTS fallback
     s = sessionmaker(bind=engine)()
@@ -30,6 +30,9 @@ def db():
 def reseller(db):
     u = User(id=1, username="rs", email="rs@x.com", role="reseller")
     db.add(u); db.commit()
+    db.add(CameraAccess(camera_id=7, user_id=u.id, granted_by=u.id, permission_level="full",
+                        invitation_id=0))  # 子專案 1：發連結者須持有此相機（自我授權列）
+    db.commit()
     return u
 
 

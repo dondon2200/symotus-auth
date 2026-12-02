@@ -8,6 +8,7 @@ from auth import get_current_user, require_role, hash_password
 from audit import log_action
 from role_policies import require_feature, role_allows
 from services.billing_v2 import assert_camera_unlocked
+from share_guard import assert_can_share, level_within, shareable_level
 
 router = APIRouter(prefix="/reseller", tags=["reseller"])
 
@@ -206,20 +207,13 @@ async def grant_access_to_managed_user(
                                      headers={"Authorization": f"Bearer {tok}"})
             ok = r.status_code == 200
         if not ok:
-            # 或者：本人已把此相機掛在自己名下（自我授權列，granted_by==self，不論
-            # permission_level）；或持有他人授予的 full（轉分享）
-            self_access = db.query(CameraAccess).filter(
-                CameraAccess.camera_id == camera_id,
-                CameraAccess.user_id == current_user.id,
-                CameraAccess.granted_by == current_user.id,
-            ).first()
-            my_access = db.query(CameraAccess).filter(
-                CameraAccess.camera_id == camera_id,
-                CameraAccess.user_id == current_user.id,
-                CameraAccess.permission_level == "full",
-            ).first()
-            if not (self_access or my_access):
+            # 或者：持有此相機的分享資格（share_guard：自我授權列依角色政策、他人授予的列依
+            # camera.share 政策），且授權等級不高於自己（子專案 1；修補前任何 full 都放行、不限等級）
+            ceiling = shareable_level(db, current_user, camera_id)
+            if ceiling is None:
                 raise HTTPException(403, "無此相機的授權資格")
+            if not level_within(permission_level, ceiling):
+                raise HTTPException(403, "不能授權高於自己授權的等級")
 
     existing = db.query(CameraAccess).filter(
         CameraAccess.camera_id == camera_id,
@@ -243,6 +237,10 @@ def list_camera_access(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role("reseller", "symotus_admin"))
 ):
+    # 子專案 1：只能看自己有分享資格的相機的授權名單（修補前任何 reseller 可列任意相機）。
+    # 沒資格一律 404，不洩漏相機存在。
+    if shareable_level(db, current_user, camera_id) is None:
+        raise HTTPException(404, "相機不存在")
     accesses = db.query(CameraAccess).filter(CameraAccess.camera_id == camera_id).all()
     return accesses
 
@@ -254,6 +252,8 @@ def grant_camera_access(
     current_user: User = Depends(require_role("reseller", "symotus_admin"))
 ):
     assert_camera_unlocked(db, current_user, camera_id)  # 計費 v2：鎖定相機不可再分配
+    # 子專案 1：只能分配自己能分享的相機（修補前不檢查歸屬）；新列等級為欄位預設 photos_stream
+    assert_can_share(db, current_user, camera_id, "photos_stream")
     user_id = body.get("user_id")
     user = db.query(User).filter(User.id == user_id, User.reseller_id == current_user.id).first()
     if not user:
