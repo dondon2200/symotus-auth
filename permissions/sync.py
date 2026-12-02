@@ -209,6 +209,8 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
         if a.granted_by == a.user_id:
             # end_user 自配對的舊列：新架構沒有對應，改由 admin 組織授權同等級，讓可見相機不變（§9）
             u = users.get(a.user_id)
+            if u is not None and u.id in mismatched and u.org_id:
+                frozen_grants.add((a.camera_id, u.org_id))
             if (u is not None and u.role == "end_user" and u.id not in mismatched and u.org_id
                     and not _is_link(a) and a.permission_level in LEVEL_ORDER
                     and a.camera_id in owner_of and owner_of[a.camera_id] is None):

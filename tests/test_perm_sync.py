@@ -198,6 +198,19 @@ def test_end_user_self_paired_camera_kept_visible(s, world):
     assert g.level == "full" and g.granted_by_org_id == admin_org.id
 
 
+def test_mismatched_self_paired_end_user_grant_frozen(s, world):
+    eu3 = add_user(s, 8, "end_user", username="selfpair")
+    add_access(s, 50, eu3, eu3.id, "full")
+    reconcile(s)
+    s.refresh(eu3)
+    eu3.role = "reseller"                                       # org 仍是 end_user 組織
+    s.commit()
+    r = reconcile(s)
+    assert any(c.kind == "role_org_mismatch" and c.user_id == eu3.id for c in r.conflicts)
+    g = s.query(CameraGrant).filter_by(camera_id=50, org_id=eu3.org_id).one()
+    assert g.revoked_at is None
+
+
 def test_reseller_id_creates_customer_link(s, world):
     eu4 = add_user(s, 9, "end_user", username="viaid", reseller_id=world["r2"].id)
     reconcile(s)
