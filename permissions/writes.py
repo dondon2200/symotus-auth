@@ -1,0 +1,151 @@
+"""組織制權限的寫入：組織、歸屬、授權表的唯一寫入入口（規格 §3.3）。
+
+router 與腳本不直接寫這幾張表。函式只 add／flush，不 commit，交易邊界由呼叫端決定。
+違反不變條件丟 InvariantError。
+"""
+from datetime import datetime
+from typing import Optional
+
+from sqlalchemy.orm import Session
+
+from models import CameraGrant, CameraOwnership, GuestGrant, Organization, ResellerCustomer, User
+from permissions.catalog import GUEST_MAX_LEVEL, JOB_ROLE_TIER, LEVEL_ORDER, TIERS
+
+ADMIN_ORG_NAME = "Symotus"
+
+
+class InvariantError(ValueError):
+    """違反組織制權限的不變條件。"""
+
+
+def _org(db: Session, org_id: int) -> Organization:
+    org = db.get(Organization, org_id)
+    if org is None:
+        raise InvariantError(f"組織 {org_id} 不存在")
+    return org
+
+
+def create_org(db: Session, name: str, tier: str, created_by: Optional[int] = None) -> Organization:
+    if tier not in TIERS:
+        raise InvariantError(f"未知的組織層級：{tier}")
+    if tier == "admin" and db.query(Organization).filter(Organization.tier == "admin").first():
+        raise InvariantError("admin 組織只能有一個")
+    org = Organization(name=name, tier=tier, status="active", created_by=created_by)
+    db.add(org)
+    db.flush()
+    return org
+
+
+def get_or_create_admin_org(db: Session) -> Organization:
+    org = db.query(Organization).filter(Organization.tier == "admin").first()
+    return org or create_org(db, ADMIN_ORG_NAME, "admin")
+
+
+def set_member(db: Session, user: User, org: Organization, job_role: str) -> None:
+    if JOB_ROLE_TIER.get(job_role) != org.tier:
+        raise InvariantError(f"職務 {job_role} 不屬於 {org.tier} 組織")
+    user.org_id, user.job_role = org.id, job_role
+    db.flush()
+
+
+def set_ownership(db: Session, camera_id: int, reseller_org_id: Optional[int], *,
+                  source: str = "sync", by: Optional[int] = None) -> bool:
+    """設定相機的負責代理商（None = admin 直營）。source="sync" 不覆寫 manual 列。回傳是否有變更。"""
+    if reseller_org_id is not None and _org(db, reseller_org_id).tier != "reseller":
+        raise InvariantError("相機的負責單位只能是 reseller 組織（或 NULL = admin 直營）")
+    row = db.get(CameraOwnership, camera_id)
+    if row is None:
+        db.add(CameraOwnership(camera_id=camera_id, reseller_org_id=reseller_org_id,
+                               source=source, updated_by=by))
+        db.flush()
+        return True
+    if row.source == "manual" and source != "manual":
+        return False
+    if row.reseller_org_id == reseller_org_id and row.source == source:
+        return False
+    row.reseller_org_id, row.source, row.updated_by = reseller_org_id, source, by
+    db.flush()
+    return True
+
+
+def add_reseller_customer(db: Session, reseller_org_id: int, end_user_org_id: int,
+                          created_by: Optional[int] = None) -> bool:
+    if _org(db, reseller_org_id).tier != "reseller" or _org(db, end_user_org_id).tier != "end_user":
+        raise InvariantError("客戶關係只能是 reseller 組織 → end_user 組織")
+    exists = db.query(ResellerCustomer).filter_by(
+        reseller_org_id=reseller_org_id, end_user_org_id=end_user_org_id).first()
+    if exists:
+        return False
+    db.add(ResellerCustomer(reseller_org_id=reseller_org_id, end_user_org_id=end_user_org_id,
+                            created_by=created_by))
+    db.flush()
+    return True
+
+
+def active_grant(db: Session, camera_id: int, org_id: int) -> Optional[CameraGrant]:
+    return db.query(CameraGrant).filter(
+        CameraGrant.camera_id == camera_id, CameraGrant.org_id == org_id,
+        CameraGrant.revoked_at.is_(None)).first()
+
+
+def grant_camera(db: Session, camera_id: int, org_id: int, granted_by_org_id: int, level: str,
+                 created_by: Optional[int] = None) -> CameraGrant:
+    """跨組織授權；已有有效授權就更新等級與授權來源。"""
+    if level not in LEVEL_ORDER:
+        raise InvariantError(f"未知的授權等級：{level}")
+    target = _org(db, org_id)
+    if target.tier != "end_user":
+        raise InvariantError("跨組織授權的對象只能是 end_user 組織")
+    granter = _org(db, granted_by_org_id)
+    if granter.tier == "reseller":
+        own = db.get(CameraOwnership, camera_id)
+        if own is None or own.reseller_org_id != granter.id:
+            raise InvariantError("只有相機的負責代理商可以授權（不允許二級代理）")
+        if not db.query(ResellerCustomer).filter_by(
+                reseller_org_id=granter.id, end_user_org_id=target.id).first():
+            raise InvariantError("授權對象不在此代理商的客戶清單")
+    elif granter.tier != "admin":
+        raise InvariantError("end_user 組織不能授權給其他組織")
+    g = active_grant(db, camera_id, org_id)
+    if g is not None:
+        g.level, g.granted_by_org_id = level, granter.id
+        db.flush()
+        return g
+    g = CameraGrant(camera_id=camera_id, org_id=org_id, granted_by_org_id=granter.id,
+                    level=level, created_by=created_by)
+    db.add(g)
+    db.flush()
+    return g
+
+
+def revoke_grant(db: Session, grant: CameraGrant, reason: str) -> None:
+    grant.revoked_at, grant.revoke_reason = datetime.utcnow(), reason
+    db.flush()
+
+
+def active_guest_grant(db: Session, camera_id: int, user_id: int) -> Optional[GuestGrant]:
+    return db.query(GuestGrant).filter(
+        GuestGrant.camera_id == camera_id, GuestGrant.user_id == user_id,
+        GuestGrant.revoked_at.is_(None)).first()
+
+
+def grant_guest(db: Session, camera_id: int, user_id: int, level: str,
+                invitation_id: Optional[int] = None) -> GuestGrant:
+    if level not in LEVEL_ORDER or LEVEL_ORDER[level] > LEVEL_ORDER[GUEST_MAX_LEVEL]:
+        raise InvariantError("訪客授權最高到「縮時與下載」")
+    if db.get(User, user_id) is None:
+        raise InvariantError(f"帳號 {user_id} 不存在")
+    gg = active_guest_grant(db, camera_id, user_id)
+    if gg is not None:
+        gg.level, gg.invitation_id = level, invitation_id
+        db.flush()
+        return gg
+    gg = GuestGrant(camera_id=camera_id, user_id=user_id, level=level, invitation_id=invitation_id)
+    db.add(gg)
+    db.flush()
+    return gg
+
+
+def revoke_guest(db: Session, guest_grant: GuestGrant, reason: str) -> None:
+    guest_grant.revoked_at, guest_grant.revoke_reason = datetime.utcnow(), reason
+    db.flush()
