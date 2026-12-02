@@ -20,6 +20,8 @@ from auth import get_current_user, to_backend_role
 from audit import log_action
 from policies import level_allows, feature_for_write
 from role_policies import role_allows
+from permissions.shadow import shadow_gate
+from permissions.actions import action_for_proxy, feature_to_action
 from services.billing_v2 import (
     assert_camera_unlocked, billing_field, camera_billing_flags, get_lock_map, locked_camera_ids,
     locked_serial_in_path,
@@ -427,8 +429,9 @@ async def create_camera(
     db: Session = Depends(get_db),
 ):
     """新增/配對相機 — 角色政策 camera.create（預設 reseller／admin；管理員可在角色權限分頁調整）"""
-    if not role_allows(db, "camera.create", current_user):
-        raise HTTPException(403, "此角色沒有「新增／配對相機」的權限")
+    with shadow_gate(current_user, "pair", None, path="POST /cameras"):
+        if not role_allows(db, "camera.create", current_user):
+            raise HTTPException(403, "此角色沒有「新增／配對相機」的權限")
     cam_token = await get_camera_backend_token(current_user)
     # 若沒有自己的 token（reseller 尚未設 camera_email），用 admin fallback
     if not cam_token:
@@ -479,10 +482,11 @@ async def get_camera(
     db: Session = Depends(get_db),
 ):
     """取得單台相機詳情（驗證權限）"""
-    allowed_ids = get_allowed_camera_ids(current_user, db)
-    if allowed_ids is not None and camera_id not in allowed_ids:
-        raise HTTPException(403, "無此相機的存取權限")
-    assert_camera_unlocked(db, current_user, camera_id)
+    with shadow_gate(current_user, "view", camera_id, path="GET /cameras/{id}"):
+        allowed_ids = get_allowed_camera_ids(current_user, db)
+        if allowed_ids is not None and camera_id not in allowed_ids:
+            raise HTTPException(403, "無此相機的存取權限")
+        assert_camera_unlocked(db, current_user, camera_id)
 
     cam_token = await get_camera_backend_token(current_user)
 
@@ -854,25 +858,26 @@ async def delete_camera(
     """
     if not confirm:
         raise HTTPException(400, "需帶 ?confirm=true 才會真正刪除")
-    assert_camera_unlocked(db, current_user, camera_id)
+    with shadow_gate(current_user, "device", camera_id, path="DELETE /cameras/{id}"):
+        assert_camera_unlocked(db, current_user, camera_id)
 
-    access = db.query(CameraAccess).filter(
-        CameraAccess.camera_id == camera_id,
-        CameraAccess.user_id == current_user.id,
-    ).first()
-    shared = bool(access and access.granted_by and access.granted_by != current_user.id)
+        access = db.query(CameraAccess).filter(
+            CameraAccess.camera_id == camera_id,
+            CameraAccess.user_id == current_user.id,
+        ).first()
+        shared = bool(access and access.granted_by and access.granted_by != current_user.id)
 
-    # D5：被分享者需政策允許（預設 full）才能刪；擁有者路徑 reseller 現在要求持有 grant，
-    # symotus_admin 維持現行（不受此限制）
-    if shared:
-        if not level_allows(db, "camera.delete", access.permission_level):
-            raise HTTPException(403, "此相機為他人分享，需「全功能管理」授權才能刪除")
-    elif current_user.role != "symotus_admin":
-        # 擁有者路徑：角色政策 camera.delete.own（預設 reseller）且持有自我 grant；admin 維持不受限
-        if not role_allows(db, "camera.delete.own", current_user):
-            raise HTTPException(403, "此角色沒有「刪除自己擁有的相機」的權限")
-        if access is None:
-            raise HTTPException(403, "無此相機的存取權限")
+        # D5：被分享者需政策允許（預設 full）才能刪；擁有者路徑 reseller 現在要求持有 grant，
+        # symotus_admin 維持現行（不受此限制）
+        if shared:
+            if not level_allows(db, "camera.delete", access.permission_level):
+                raise HTTPException(403, "此相機為他人分享，需「全功能管理」授權才能刪除")
+        elif current_user.role != "symotus_admin":
+            # 擁有者路徑：角色政策 camera.delete.own（預設 reseller）且持有自我 grant；admin 維持不受限
+            if not role_allows(db, "camera.delete.own", current_user):
+                raise HTTPException(403, "此角色沒有「刪除自己擁有的相機」的權限")
+            if access is None:
+                raise HTTPException(403, "無此相機的存取權限")
 
     # token：自己的 → 借 granter token（F-13，排除自我授權）→ admin fallback
     cam_token = await get_camera_backend_token(current_user)
@@ -919,6 +924,13 @@ async def delete_camera(
 async def resolve_nas_token(db: Session, current_user: User, camera_id, feature: str = "photos.view") -> str:
     """NAS 照片用的 Camera Backend token：自己 → 授權者 → admin（F-3／F-13），並檢查被分享者的功能層級。
     camera_id 可為 None（沒指定相機的清單查詢）。照片清單、打包下載共用。"""
+    if not camera_id:
+        return await _resolve_nas_token(db, current_user, camera_id, feature)
+    with shadow_gate(current_user, feature_to_action(feature), int(camera_id), path=f"NAS {feature}"):
+        return await _resolve_nas_token(db, current_user, camera_id, feature)
+
+
+async def _resolve_nas_token(db: Session, current_user: User, camera_id, feature: str) -> str:
     cam_token = await get_camera_backend_token(current_user)
 
     # F-3：此相機的 grant（決定是否允許 granter/admin fallback）
@@ -1329,42 +1341,44 @@ async def proxy_camera_api(
     先驗證權限，再轉發到 Camera Backend
     path 為空時轉發到 /api/cameras/{id} 本體（如更新相機名稱）。
     """
-    allowed_ids = get_allowed_camera_ids(current_user, db)
-    if allowed_ids is not None and camera_id not in allowed_ids:
-        raise HTTPException(403, "無此相機的存取權限")
-    assert_camera_unlocked(db, current_user, camera_id)
+    with shadow_gate(current_user, action_for_proxy(request.method, path), camera_id,
+                     path=f"{request.method} /cameras/{{id}}/{(path or '').split('/')[0]}"):
+        allowed_ids = get_allowed_camera_ids(current_user, db)
+        if allowed_ids is not None and camera_id not in allowed_ids:
+            raise HTTPException(403, "無此相機的存取權限")
+        assert_camera_unlocked(db, current_user, camera_id)
 
-    # 此相機的 camera_access grant（供 F-5 等級檢查 與 F-3 fallback 閘 共用）
-    access = db.query(CameraAccess).filter(
-        CameraAccess.camera_id == camera_id,
-        CameraAccess.user_id == current_user.id,
-    ).first()
-    allow_fallback = (access is not None) or current_user.role == "symotus_admin"
+        # 此相機的 camera_access grant（供 F-5 等級檢查 與 F-3 fallback 閘 共用）
+        access = db.query(CameraAccess).filter(
+            CameraAccess.camera_id == camera_id,
+            CameraAccess.user_id == current_user.id,
+        ).first()
+        allow_fallback = (access is not None) or current_user.role == "symotus_admin"
 
-    # F-5：寫入類操作依 FeaturePolicy 政策檢查（預設＝原「需 full」行為）。
-    # 只約束「真正的被分享者」：自我配對列（granted_by==自己，如訂閱通知時自動建立的
-    # stream_only 列）視同擁有者，不降權；symotus_admin 一律豁免。
-    # 路徑分流：ptz/reboot/autofocus→camera.control、空路徑→camera.rename、其餘→camera.settings。
-    if (request.method not in ("GET", "HEAD") and access
-            and access.granted_by != current_user.id
-            and current_user.role != "symotus_admin"):
-        feature = feature_for_write(path)
-        if not level_allows(db, feature, access.permission_level):
-            raise HTTPException(403, f"此操作需要更高的授權等級（{feature}）")
-        if feature == "device.replace":
-            # 定案③配套：被分享者執行換機/撤機必留稽核
-            log_action(db, current_user, "device.replace", "camera", camera_id,
-                       f"path={path} via_grant_from={access.granted_by}")
-            db.commit()
+        # F-5：寫入類操作依 FeaturePolicy 政策檢查（預設＝原「需 full」行為）。
+        # 只約束「真正的被分享者」：自我配對列（granted_by==自己，如訂閱通知時自動建立的
+        # stream_only 列）視同擁有者，不降權；symotus_admin 一律豁免。
+        # 路徑分流：ptz/reboot/autofocus→camera.control、空路徑→camera.rename、其餘→camera.settings。
+        if (request.method not in ("GET", "HEAD") and access
+                and access.granted_by != current_user.id
+                and current_user.role != "symotus_admin"):
+            feature = feature_for_write(path)
+            if not level_allows(db, feature, access.permission_level):
+                raise HTTPException(403, f"此操作需要更高的授權等級（{feature}）")
+            if feature == "device.replace":
+                # 定案③配套：被分享者執行換機/撤機必留稽核
+                log_action(db, current_user, "device.replace", "camera", camera_id,
+                           f"path={path} via_grant_from={access.granted_by}")
+                db.commit()
 
-    # 縮時影片下載走 spark 代理無認證，故在列表端阻斷 job id 洩漏（D3）：
-    # 低等級真被分享者連 timelapse-jobs 清單（含 job id/下載連結）都不可讀。
-    if (request.method == "GET" and access
-            and access.granted_by != current_user.id
-            and current_user.role != "symotus_admin"
-            and (path or "").split("/")[0].lower().startswith("timelapse-jobs")):
-        if not level_allows(db, "photos.download", access.permission_level):
-            raise HTTPException(403, "此操作需要更高的授權等級（photos.download）")
+        # 縮時影片下載走 spark 代理無認證，故在列表端阻斷 job id 洩漏（D3）：
+        # 低等級真被分享者連 timelapse-jobs 清單（含 job id/下載連結）都不可讀。
+        if (request.method == "GET" and access
+                and access.granted_by != current_user.id
+                and current_user.role != "symotus_admin"
+                and (path or "").split("/")[0].lower().startswith("timelapse-jobs")):
+            if not level_allows(db, "photos.download", access.permission_level):
+                raise HTTPException(403, "此操作需要更高的授權等級（photos.download）")
 
     # A3 決策（2026-07-27）：admin 不受 TechSupportGrant 限制——它是「同意記錄」而非閘門。
     # 落地方式：admin 的寫入操作若未被任何有效支援授權涵蓋，寫一筆稽核（不阻擋），

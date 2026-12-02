@@ -19,6 +19,7 @@ from auth import (get_current_user, require_role, hash_password,
 from audit import log_action
 from share_guard import assert_can_share, level_within, shareable_level
 from role_policies import role_allows
+from permissions.shadow import shadow_gate
 from config import settings
 from schemas import utc_iso
 from routers.auth import get_camera_token, _rate_limit
@@ -124,10 +125,11 @@ def create_invitation(
     if invitee_email and _is_reserved_identity_email(invitee_email):
         raise HTTPException(400, "此 Email 為平台保留身分，不可作為分享對象")
 
-    # 計費 v2：鎖定相機不可建立分享（admin 例外）
-    assert_camera_unlocked(db, current_user, body.camera_id)
+    with shadow_gate(current_user, "link", body.camera_id, path="POST /invitations"):
+        # 計費 v2：鎖定相機不可建立分享（admin 例外）
+        assert_camera_unlocked(db, current_user, body.camera_id)
 
-    _assert_can_share(db, current_user, body.camera_id, body.permission_level)
+        _assert_can_share(db, current_user, body.camera_id, body.permission_level)
 
     # 防重複：同相機同模式已有仍有效的連結（pending/accepted 皆算，連結可重複接受）→ 回傳現有連結
     existing_inv = db.query(CameraInvitation).filter(
