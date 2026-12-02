@@ -145,6 +145,8 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
     # 2. 相機歸屬
     frozen_cams = {a.camera_id for a in accesses
                    if a.granted_by == a.user_id and a.user_id in mismatched}
+    frozen_cams |= {a.camera_id for a in accesses
+                    if a.granted_by != a.user_id and a.granted_by in mismatched}
     candidates = defaultdict(set)
     for a in accesses:
         if a.granted_by != a.user_id:
@@ -268,6 +270,8 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
         if cur is None:
             grant_camera(db, cam, org_id, granter_org, level)
             r.grants_added += 1
+        elif (cam, org_id) in frozen_grants:
+            continue
         elif cur.level != level or cur.granted_by_org_id != granter_org:
             grant_camera(db, cam, org_id, granter_org, level)
             r.grants_updated += 1
@@ -283,6 +287,8 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
         if cur is None:
             grant_guest(db, cam, user_id, level, inv_id)
             r.guests_added += 1
+        elif (cam, user_id) in frozen_guests:
+            continue
         elif cur.level != level or cur.invitation_id != inv_id:
             grant_guest(db, cam, user_id, level, inv_id)
             r.guests_updated += 1

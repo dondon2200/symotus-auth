@@ -4,6 +4,7 @@ import pytest
 from models import (CameraGrant, CameraInvitation, CameraOwnership, GuestGrant, Organization,
                     ResellerCustomer, User)
 from permissions.sync import reconcile
+from permissions.writes import set_member
 from tests.perm_helpers import make_factory, add_user, add_access
 
 
@@ -183,6 +184,8 @@ def test_override_to_mismatched_user_does_not_crash(s, world):
     s.commit()
     r = reconcile(s, overrides={11: "builder"})
     assert any(c.kind == "override_unknown_user" and c.camera_id == 11 for c in r.conflicts)
+    own = s.get(CameraOwnership, 11)
+    assert own.reseller_org_id == world["r2"].org_id and own.source != "manual"
 
 
 def test_end_user_self_paired_camera_kept_visible(s, world):
@@ -223,3 +226,31 @@ def test_unknown_level_reported_not_crash(s, world):
     add_access(s, 13, world["eu"], world["admin"].id, "admin")
     r = reconcile(s)
     assert any(c.kind == "unknown_level" and c.camera_id == 13 for c in r.conflicts)
+
+
+def test_mismatched_granter_camera_ownership_frozen(s, world):
+    add_access(s, 40, world["eu"], world["r2"].id, "full")      # 乙授權 40，但乙沒有 40 的自我授權
+    r = reconcile(s)
+    assert any(c.kind == "unknown_owner" and c.camera_id == 40 for c in r.conflicts)
+    assert s.get(CameraOwnership, 40) is None
+    world["r2"].role = "end_user"
+    s.commit()
+    r = reconcile(s)
+    assert s.get(CameraOwnership, 40) is None
+    assert r.ownership_changed == 0
+
+
+def test_frozen_grant_not_updated(s, world):
+    reconcile(s)
+    eu2 = add_user(s, 30, "end_user", username="eu2")
+    set_member(s, eu2, s.get(Organization, world["eu"].org_id), "end_user.viewer")
+    add_access(s, 10, eu2, world["admin"].id, "stream_only")
+    s.commit()
+    reconcile(s)
+    world["r1"].role = "end_user"                               # org 仍是 reseller 組織
+    s.commit()
+    r = reconcile(s)
+    g = s.query(CameraGrant).filter_by(camera_id=10, org_id=world["eu"].org_id).filter(
+        CameraGrant.revoked_at.is_(None)).one()
+    assert g.level == "photos_stream" and g.granted_by_org_id == world["r1"].org_id
+    assert r.grants_updated == 0
