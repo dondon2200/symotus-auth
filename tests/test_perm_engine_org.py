@@ -102,3 +102,19 @@ def test_assign_role_cannot_exceed_own_actions(w):
     w["s"].commit(); invalidate_role_actions_cache()
     mgr = w["person"](1, w["r1"], "reseller.manager")
     assert can_assign_role(w["s"], mgr, "reseller.installer", w["r1"].id).reason == "exceeds_own_actions"
+
+
+def test_grant_requires_camera_and_target(w):
+    # 缺任一參數一律拒絕（fail-closed），不論角色是經銷或管理員
+    sales = w["person"](1, w["r1"], "reseller.sales")
+    assert can_org(w["s"], sales, "grant", camera_id=CAM).reason == "missing_target"
+    assert can_org(w["s"], sales, "grant", target_org_id=w["eu"].id).reason == "missing_target"
+    adm = w["person"](2, w["admin"], "admin.sales")
+    assert can_org(w["s"], adm, "grant", target_org_id=w["eu"].id).reason == "missing_target"
+
+
+def test_grant_to_disabled_customer_denied(w):
+    w["eu"].status = "disabled"
+    w["s"].commit()
+    sales = w["person"](1, w["r1"], "reseller.sales")
+    assert can_org(w["s"], sales, "grant", camera_id=CAM, target_org_id=w["eu"].id).reason == "target_disabled"

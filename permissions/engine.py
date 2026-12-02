@@ -164,18 +164,21 @@ def can_org(db: Session, user: Optional[User], action: str, *,
             return Decision(True, "ok")
         return _deny("other_org")
 
-    # grant
-    if target_org_id is not None:
-        target = db.get(Organization, target_org_id)
-        if target is None or target.tier != "end_user":
-            return _deny("target_not_end_user")
+    # grant：缺相機或目標組織一律拒絕（fail-closed），管理員也一樣
+    if camera_id is None or target_org_id is None:
+        return _deny("missing_target")
+    target = db.get(Organization, target_org_id)
+    if target is None or target.tier != "end_user":
+        return _deny("target_not_end_user")
+    if target.status != "active":
+        return _deny("target_disabled")
     if org.tier == "admin":
         return Decision(True, "ok")
     if org.tier != "reseller":
         return _deny("grant_tier")
-    if camera_id is not None and not _owned_by(db, camera_id, org.id):
+    if not _owned_by(db, camera_id, org.id):
         return _deny("not_owner")
-    if target_org_id is not None and not db.query(ResellerCustomer).filter_by(
+    if not db.query(ResellerCustomer).filter_by(
             reseller_org_id=org.id, end_user_org_id=target_org_id).first():
         return _deny("not_customer")
     return Decision(True, "ok")
