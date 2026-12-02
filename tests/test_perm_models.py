@@ -63,3 +63,10 @@ def test_permission_diff_key_is_unique(s):
     s.add(PermissionDiff(**row, hits=1))
     with pytest.raises(IntegrityError):
         s.commit()
+
+
+def test_second_admin_org_rejected(s):
+    _org(s, "Symotus", "admin")
+    with pytest.raises(IntegrityError):
+        _org(s, "另一個", "admin")
+    s.rollback()

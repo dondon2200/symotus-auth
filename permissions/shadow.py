@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import HTTPException
-from sqlalchemy.exc import DBAPIError, TimeoutError as SATimeoutError
+from sqlalchemy.exc import InterfaceError, OperationalError, TimeoutError as SATimeoutError
 
 import permissions.settings as perm_settings
 from models import PermissionDiff, User
@@ -61,8 +61,9 @@ def compare(user_id: int, action: str, camera_id: Optional[int], legacy_allowed:
                 d = _evaluate(s, user_id, action, camera_id, target_org_id)
                 new_result = "allow" if d.allowed else "deny"
                 reason = f"{d.relation or '-'}:{d.reason}"
-            except (DBAPIError, SATimeoutError):
-                raise  # 資料庫問題不是規則錯誤，交給外層記 log
+            except (OperationalError, InterfaceError, SATimeoutError):
+                raise  # 連線類問題（斷線、逾時）不是規則錯誤，交給外層記 log；
+                # ProgrammingError／DataError 等 schema 問題要落到下面記成 error
             except Exception as e:  # 新規則出錯：以舊規則為準，只記一筆
                 s.rollback()
                 new_result, reason = "error", f"{type(e).__name__}: {e}"[:500]

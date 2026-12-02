@@ -207,13 +207,31 @@ async def startup():
                         "ALTER TABLE users ADD COLUMN IF NOT EXISTS org_id INTEGER",
                         "ALTER TABLE users ADD COLUMN IF NOT EXISTS job_role VARCHAR",
                         "ALTER TABLE camera_invitations ADD COLUMN IF NOT EXISTS org_id INTEGER",
-                        "CREATE INDEX IF NOT EXISTS ix_users_org_id ON users (org_id)",
                     ):
                         conn.execute(text(stmt))
                     conn.commit()
                 except Exception as e:
                     conn.rollback()
                     logger.warning(f"schema migration 補欄位失敗（略過，可能是權限不足或鎖表）：{e}")
+            # 索引獨立一個交易：PostgreSQL 的 DDL 是交易式的，索引失敗不可連帶回滾欄位
+            with engine.connect() as conn:
+                try:
+                    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_users_org_id ON users (org_id)"))
+                    conn.commit()
+                except Exception as e:
+                    conn.rollback()
+                    logger.warning(f"schema migration 建索引失敗（略過，可能是權限不足或鎖表）：{e}")
+            # 單一 admin 組織的資料庫層不變量（create_all 不會替既有表補索引）
+            with engine.connect() as conn:
+                try:
+                    conn.execute(text(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_organizations_single_admin "
+                        "ON organizations (tier) WHERE tier = 'admin'"
+                    ))
+                    conn.commit()
+                except Exception as e:
+                    conn.rollback()
+                    logger.warning(f"schema migration 建 admin 組織唯一索引失敗（略過，可能已有重複資料）：{e}")
 
             # 補上 gdrive_jobs 新流程欄位（OAuth + Picker）並放寬 folder_url
             with engine.connect() as conn:

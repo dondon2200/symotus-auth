@@ -90,3 +90,4 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS org_id INTEGER;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS job_role VARCHAR;
 CREATE INDEX IF NOT EXISTS ix_users_org_id ON users (org_id);
 ALTER TABLE camera_invitations ADD COLUMN IF NOT EXISTS org_id INTEGER;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_organizations_single_admin ON organizations (tier) WHERE tier = 'admin';

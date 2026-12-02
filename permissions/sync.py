@@ -11,6 +11,7 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from typing import Optional
 
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from database import SessionLocal
@@ -34,7 +35,11 @@ CONFLICT_KINDS = {
     "override_unknown_user": "人工指定的負責代理商帳號不存在或不是 reseller",
     "role_org_mismatch": "帳號角色與所屬組織層級不一致",
     "unknown_level": "授權等級不是已知的三種",
+    "sync_in_progress": "另一個同步正在執行",
 }
+
+# 任意常數，專屬於這支同步，用來擋住併發執行（PostgreSQL advisory lock）
+SYNC_ADVISORY_LOCK_KEY = 7302401
 
 
 @dataclass
@@ -99,7 +104,18 @@ def reconcile(db: Session, *, dry_run: bool = False,
     return report
 
 
+def _try_sync_lock(db: Session) -> bool:
+    """取得交易層級 advisory lock（commit／rollback 時自動釋放）。SQLite 沒有，直接視為取得。"""
+    if db.bind.dialect.name != "postgresql":
+        return True
+    return bool(db.execute(text("SELECT pg_try_advisory_xact_lock(:k)"),
+                           {"k": SYNC_ADVISORY_LOCK_KEY}).scalar())
+
+
 def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
+    if not _try_sync_lock(db):
+        r.conflicts.append(Conflict("sync_in_progress", None, None, "另一個同步正在執行，本次略過"))
+        return
     had_admin = db.query(Organization).filter(Organization.tier == "admin").first() is not None
     admin_org = get_or_create_admin_org(db)
     if not had_admin:

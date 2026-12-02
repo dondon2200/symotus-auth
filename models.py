@@ -528,6 +528,12 @@ class Organization(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
     created_by = Column(Integer, nullable=True)
 
+    # 資料庫層保證只有一個 admin 組織
+    __table_args__ = (
+        Index("uq_organizations_single_admin", "tier", unique=True,
+              postgresql_where=text("tier = 'admin'"), sqlite_where=text("tier = 'admin'")),
+    )
+
 
 class JobRolePermission(Base):
     """職務 × 動作的勾選（目錄在 permissions/catalog.py；seed 只補缺列、不覆寫 admin 調整值）。"""

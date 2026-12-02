@@ -254,3 +254,11 @@ def test_frozen_grant_not_updated(s, world):
         CameraGrant.revoked_at.is_(None)).one()
     assert g.level == "photos_stream" and g.granted_by_org_id == world["r1"].org_id
     assert r.grants_updated == 0
+
+
+def test_sync_skipped_when_lock_held(s, monkeypatch):
+    import permissions.sync as sync_mod
+    monkeypatch.setattr(sync_mod, "_try_sync_lock", lambda db: False)
+    report = reconcile(s)
+    assert [c.kind for c in report.conflicts] == ["sync_in_progress"]
+    assert s.query(Organization).count() == 0

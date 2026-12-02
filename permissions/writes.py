@@ -28,7 +28,7 @@ def _org(db: Session, org_id: int) -> Organization:
 def create_org(db: Session, name: str, tier: str, created_by: Optional[int] = None) -> Organization:
     if tier not in TIERS:
         raise InvariantError(f"未知的組織層級：{tier}")
-    if tier == "admin" and db.query(Organization).filter(Organization.tier == "admin").first():
+    if tier == "admin" and db.query(Organization).filter(Organization.tier == "admin").order_by(Organization.id).first():
         raise InvariantError("admin 組織只能有一個")
     org = Organization(name=name, tier=tier, status="active", created_by=created_by)
     db.add(org)

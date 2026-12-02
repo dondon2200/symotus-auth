@@ -221,6 +221,21 @@ def test_db_error_in_rule_not_recorded_as_error(env, monkeypatch):
     assert _diffs(env["s"]) == []
 
 
+def test_programming_error_in_rule_recorded_as_error(env, monkeypatch):
+    import sqlalchemy.exc as sa_exc
+    import permissions.shadow as sh
+
+    def boom(*a, **k):
+        raise sa_exc.ProgrammingError("select", {}, Exception("column org_id does not exist"))
+    monkeypatch.setattr(sh, "can", boom)
+    _shadow(env["s"])
+    compare(env["owner"].id, "view", CAM, True, now=1.0)
+    rows = _diffs(env["s"])
+    assert len(rows) == 1
+    assert rows[0].new_result == "error"
+    assert "ProgrammingError" in rows[0].reason
+
+
 def test_query_phase_failure_returns_hits(env, monkeypatch):
     factory = ps.session_factory
     state = {"fail": True}
