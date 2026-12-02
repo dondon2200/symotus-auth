@@ -8,7 +8,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from models import CameraGrant, CameraOwnership, GuestGrant, Organization, User
+from models import CameraGrant, CameraOwnership, GuestGrant, Organization, ResellerCustomer, User
 from permissions.catalog import (
     CAMERA_ACTIONS, GUEST_ACTIONS, JOB_ROLE_TIER, LEVEL_ACTIONS, role_actions,
 )
@@ -129,3 +129,67 @@ def visible_camera_ids(db: Session, user: User) -> Optional[set]:
     ids |= {g.camera_id for g in db.query(GuestGrant).filter(
         GuestGrant.user_id == user.id, GuestGrant.revoked_at.is_(None)).all()}
     return ids
+
+
+ORG_LEVEL_ACTIONS = ("grant", "members", "billing", "pair")
+
+
+def can_org(db: Session, user: Optional[User], action: str, *,
+            target_org_id: Optional[int] = None, camera_id: Optional[int] = None) -> Decision:
+    """組織層級動作（規格 §4.3）。pair＝配對新相機，需要職務的 device 權限。"""
+    if action not in ORG_LEVEL_ACTIONS:
+        return _deny(f"unknown_action:{action}")
+    org, problem = _check_user_and_org(db, user)
+    if problem:
+        return _deny(problem)
+    if org is None:
+        return _deny("no_org")
+    acts = _member_actions(db, user, org)
+    if acts is None:
+        return _deny("job_role_mismatch")
+
+    if action == "pair":
+        if org.tier not in ("admin", "reseller"):
+            return _deny("pair_tier")
+        return Decision("device" in acts, "ok" if "device" in acts else "job_role_denies")
+    if action not in acts:
+        return _deny("job_role_denies")
+
+    if action == "members":
+        if target_org_id is not None and target_org_id != org.id:
+            return _deny("other_org")
+        return Decision(True, "ok")
+    if action == "billing":
+        if org.tier == "admin" or target_org_id in (None, org.id):
+            return Decision(True, "ok")
+        return _deny("other_org")
+
+    # grant
+    if target_org_id is not None:
+        target = db.get(Organization, target_org_id)
+        if target is None or target.tier != "end_user":
+            return _deny("target_not_end_user")
+    if org.tier == "admin":
+        return Decision(True, "ok")
+    if org.tier != "reseller":
+        return _deny("grant_tier")
+    if camera_id is not None and not _owned_by(db, camera_id, org.id):
+        return _deny("not_owner")
+    if target_org_id is not None and not db.query(ResellerCustomer).filter_by(
+            reseller_org_id=org.id, end_user_org_id=target_org_id).first():
+        return _deny("not_customer")
+    return Decision(True, "ok")
+
+
+def can_assign_role(db: Session, user: Optional[User], job_role: str, target_org_id: int) -> Decision:
+    """能不能把 target_org 的某人指派成 job_role：要有 members 權限、職務層級相符、權限是自己的子集。"""
+    d = can_org(db, user, "members", target_org_id=target_org_id)
+    if not d.allowed:
+        return d
+    target = db.get(Organization, target_org_id)
+    if target is None or JOB_ROLE_TIER.get(job_role) != target.tier:
+        return _deny("role_tier_mismatch")
+    mine = _member_actions(db, user, _org_of(db, user)) or frozenset()
+    if not role_actions(db, job_role) <= mine:
+        return _deny("exceeds_own_actions")
+    return Decision(True, "ok")
