@@ -1,0 +1,243 @@
+"""從舊資料（users／camera_access／camera_invitations）同步到組織制的表（規格 §5）。
+
+可重複執行：第一次是搬遷，之後在影子模式期間每小時跑一次，讓新表跟上新帳號、新配對、
+新增或撤銷的授權。子專案 3 切到 new 模式、改由新表當權威之後，這個同步要停用。
+
+判斷不出來的情況不自動決定，列進 conflicts，由人工用 overrides 指定歸屬。
+"""
+import asyncio
+import logging
+from collections import defaultdict
+from dataclasses import asdict, dataclass, field
+from typing import Optional
+
+from sqlalchemy.orm import Session
+
+from models import (CameraAccess, CameraGrant, CameraInvitation, CameraOwnership, GuestGrant,
+                    Organization, User)
+from permissions.catalog import GUEST_MAX_LEVEL, LEVEL_ORDER, cap_level
+from permissions.writes import (
+    add_reseller_customer, create_org, get_or_create_admin_org, grant_camera, grant_guest,
+    revoke_grant, revoke_guest, set_member, set_ownership,
+)
+
+logger = logging.getLogger(__name__)
+
+CONFLICT_KINDS = {
+    "multiple_owners": "同一台相機有兩個以上 reseller 自我授權",
+    "unknown_owner": "相機沒有 reseller 自我授權，卻有 reseller 發出的授權",
+    "end_user_self_grant": "end_user 有自我授權列（新架構沒有對應）",
+    "end_user_reshare": "end_user 直接授權給別人（新架構不允許）",
+    "granter_not_owner": "reseller 授權了不是自己負責的相機",
+    "reseller_holds_foreign_camera": "reseller 持有別人授予的相機（新架構不允許）",
+    "override_unknown_user": "人工指定的負責代理商帳號不存在或不是 reseller",
+}
+
+
+@dataclass
+class Conflict:
+    kind: str
+    camera_id: Optional[int]
+    user_id: Optional[int]
+    detail: str
+
+
+@dataclass
+class SyncReport:
+    orgs_created: int = 0
+    members_set: int = 0
+    ownership_changed: int = 0
+    customers_added: int = 0
+    grants_added: int = 0
+    grants_updated: int = 0
+    grants_revoked: int = 0
+    guests_added: int = 0
+    guests_updated: int = 0
+    guests_revoked: int = 0
+    invitations_tagged: int = 0
+    conflicts: list = field(default_factory=list)
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+def _is_link(a: CameraAccess) -> bool:
+    return a.invitation_id not in (None, 0)
+
+
+def _keep_higher(want: dict, key, value) -> None:
+    """value[0] 是等級；同一個 key 有多筆來源時保留等級較高的。"""
+    cur = want.get(key)
+    if cur is None or LEVEL_ORDER[value[0]] > LEVEL_ORDER[cur[0]]:
+        want[key] = value
+
+
+def reconcile(db: Session, *, dry_run: bool = False,
+              overrides: Optional[dict] = None) -> SyncReport:
+    report = SyncReport()
+    try:
+        _reconcile(db, report, overrides or {})
+        if dry_run:
+            db.rollback()
+        else:
+            db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return report
+
+
+def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
+    had_admin = db.query(Organization).filter(Organization.tier == "admin").first() is not None
+    admin_org = get_or_create_admin_org(db)
+    if not had_admin:
+        r.orgs_created += 1
+    users = {u.id: u for u in db.query(User).all()}
+    accesses = db.query(CameraAccess).all()
+    by_user = defaultdict(list)
+    for a in accesses:
+        by_user[a.user_id].append(a)
+
+    # 1. 帳號 → 組織（已有 org_id 的不動，人工合併後的結果會保留）
+    for u in sorted(users.values(), key=lambda x: x.id):
+        if u.org_id:
+            continue
+        if u.role == "symotus_admin":
+            set_member(db, u, admin_org, "admin.sysadmin")
+        elif u.role == "reseller":
+            org = create_org(db, u.full_name or u.username, "reseller")
+            r.orgs_created += 1
+            set_member(db, u, org, "reseller.manager")
+        elif u.role == "end_user":
+            direct = [a for a in by_user[u.id] if a.granted_by != u.id and not _is_link(a)]
+            if u.reseller_id is None and not direct:
+                continue  # 只靠連結取得相機（或什麼都沒有）→ 訪客
+            org = create_org(db, u.full_name or u.username, "end_user")
+            r.orgs_created += 1
+            set_member(db, u, org, "end_user.manager")
+        else:
+            continue
+        r.members_set += 1
+
+    # 2. 相機歸屬
+    candidates = defaultdict(set)
+    for a in accesses:
+        if a.granted_by != a.user_id:
+            continue
+        u = users.get(a.user_id)
+        if u is None:
+            continue
+        if u.role == "reseller":
+            candidates[a.camera_id].add(u.org_id)
+        elif u.role == "end_user":
+            r.conflicts.append(Conflict("end_user_self_grant", a.camera_id, u.id,
+                                        f"{u.username} 自我授權 {a.permission_level}"))
+
+    by_username = {u.username: u for u in users.values()}
+    for cam, uname in overrides.items():
+        if uname is None:
+            org_id = None
+        else:
+            ou = by_username.get(uname)
+            if ou is None or ou.role != "reseller" or not ou.org_id:
+                r.conflicts.append(Conflict("override_unknown_user", cam, None, f"找不到 reseller 帳號 {uname}"))
+                continue
+            org_id = ou.org_id
+        if set_ownership(db, cam, org_id, source="manual"):
+            r.ownership_changed += 1
+
+    reseller_granted = {a.camera_id for a in accesses if a.granted_by != a.user_id
+                        and getattr(users.get(a.granted_by), "role", None) == "reseller"}
+    for cam in sorted({a.camera_id for a in accesses}):
+        if cam in overrides:
+            continue
+        orgs = candidates.get(cam, set())
+        if len(orgs) > 1:
+            names = ", ".join(sorted(u.username for u in users.values()
+                                     if u.role == "reseller" and u.org_id in orgs))
+            r.conflicts.append(Conflict("multiple_owners", cam, None, names))
+            continue
+        if len(orgs) == 1:
+            target = next(iter(orgs))
+        elif cam in reseller_granted:
+            r.conflicts.append(Conflict("unknown_owner", cam, None, "沒有任何 reseller 自我授權"))
+            continue
+        else:
+            target = None  # admin 直營
+        if set_ownership(db, cam, target, source="sync"):
+            r.ownership_changed += 1
+    owner_of = {o.camera_id: o.reseller_org_id for o in db.query(CameraOwnership).all()}
+
+    # 3. 期望的授權
+    want_grants: dict = {}     # (camera_id, org_id) -> (level, granter_org_id)
+    want_guests: dict = {}     # (camera_id, user_id) -> (level, invitation_id)
+    want_customers: set = set()
+    for a in accesses:
+        if a.granted_by == a.user_id:
+            continue
+        u, g = users.get(a.user_id), users.get(a.granted_by)
+        if u is None or g is None or u.role == "symotus_admin":
+            continue
+        if _is_link(a) or u.org_id is None:
+            level = cap_level(a.permission_level, GUEST_MAX_LEVEL)
+            _keep_higher(want_guests, (a.camera_id, u.id), (level, a.invitation_id if _is_link(a) else None))
+            continue
+        if u.role == "reseller":
+            r.conflicts.append(Conflict("reseller_holds_foreign_camera", a.camera_id, u.id,
+                                        f"{u.username} 由 {g.username} 授予 {a.permission_level}"))
+            continue
+        if g.role == "symotus_admin":
+            granter_org = admin_org.id
+        elif g.role == "reseller":
+            if a.camera_id not in owner_of or owner_of[a.camera_id] != g.org_id:
+                r.conflicts.append(Conflict("granter_not_owner", a.camera_id, u.id, f"{g.username} → {u.username}"))
+                continue
+            granter_org = g.org_id
+            want_customers.add((g.org_id, u.org_id))
+        else:
+            r.conflicts.append(Conflict("end_user_reshare", a.camera_id, u.id, f"{g.username} → {u.username}"))
+            continue
+        _keep_higher(want_grants, (a.camera_id, u.org_id), (a.permission_level, granter_org))
+
+    # 4. 套用（客戶關係要先於授權，grant_camera 會檢查）
+    for reseller_org, eu_org in sorted(want_customers):
+        if add_reseller_customer(db, reseller_org, eu_org):
+            r.customers_added += 1
+
+    active = {(g.camera_id, g.org_id): g for g in
+              db.query(CameraGrant).filter(CameraGrant.revoked_at.is_(None)).all()}
+    for (cam, org_id), (level, granter_org) in sorted(want_grants.items()):
+        cur = active.get((cam, org_id))
+        if cur is None:
+            grant_camera(db, cam, org_id, granter_org, level)
+            r.grants_added += 1
+        elif cur.level != level or cur.granted_by_org_id != granter_org:
+            grant_camera(db, cam, org_id, granter_org, level)
+            r.grants_updated += 1
+    for key, cur in active.items():
+        if key not in want_grants:
+            revoke_grant(db, cur, "legacy_removed")
+            r.grants_revoked += 1
+
+    active_guests = {(g.camera_id, g.user_id): g for g in
+                     db.query(GuestGrant).filter(GuestGrant.revoked_at.is_(None)).all()}
+    for (cam, user_id), (level, inv_id) in sorted(want_guests.items()):
+        cur = active_guests.get((cam, user_id))
+        if cur is None:
+            grant_guest(db, cam, user_id, level, inv_id)
+            r.guests_added += 1
+        elif cur.level != level or cur.invitation_id != inv_id:
+            grant_guest(db, cam, user_id, level, inv_id)
+            r.guests_updated += 1
+    for key, cur in active_guests.items():
+        if key not in want_guests:
+            revoke_guest(db, cur, "legacy_removed")
+            r.guests_revoked += 1
+
+    # 5. 分享連結標上所屬組織
+    for inv in db.query(CameraInvitation).filter(CameraInvitation.org_id.is_(None)).all():
+        u = users.get(inv.inviter_id)
+        if u is not None and u.org_id:
+            inv.org_id = u.org_id
+            r.invitations_tagged += 1
+    db.flush()
