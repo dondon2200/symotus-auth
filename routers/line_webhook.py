@@ -514,7 +514,13 @@ def _silence_camera_for_all_bound_accounts(db: Session, line_user_id: str, cam_i
     而不只是目前作用中那一個（FIX 3）——推播是送給所有綁定帳號的聯集，
     只關掉 active 帳號的話，其餘帳號名下若也有這台相機的存取，開機時仍會推播，
     使用者收到的「已取消」回覆就會是錯的。每個帳號沿用原本 0-c/0-d 的邏輯：
-    有列就全部關閉，沒有列（例如 admin 全域收通知）就補一列退訂標記。"""
+    有列就全部關閉，沒有列時只有 admin（全域收通知）補一列退訂標記。
+
+    2026-12-02 整體審查 C1：cam_id 是使用者在聊天室打的字，完全沒驗證歸屬。修補前非 admin
+    沒有列也會補一列 granted_by==自己 的 camera_access，等於任何綁定 LINE 的帳號都能對任意
+    相機造出「自我授權」（舊規則視同擁有者：看得到、proxy 寫入不受 F-5 限制、可走 admin token
+    fallback）。非 admin 沒有列本來就收不到這台相機的通知，退訂是 no-op——比照
+    routers/cameras.py `_set_notify` 的 C-1 修正。"""
     user_ids = {r.user_id for r in db.query(UserLineAccount)
                 .filter(UserLineAccount.line_user_id == line_user_id).all()}
     for uid in user_ids:
@@ -525,7 +531,9 @@ def _silence_camera_for_all_bound_accounts(db: Session, line_user_id: str, cam_i
         if rows:
             for access in rows:
                 access.notify_on_online = False
-        else:
+            continue
+        u = db.query(User).filter(User.id == uid).first()
+        if u is not None and u.role == "symotus_admin":
             db.add(CameraAccess(
                 camera_id=cam_id, user_id=uid,
                 granted_by=uid, permission_level="stream_only",

@@ -25,7 +25,7 @@ _LEVEL_LABELS = {"full": "全功能管理", "photos_stream": "縮時與下載", 
 
 def shareable_level(db: Session, user: Optional[User], camera_id: int) -> Optional[str]:
     """回傳 user 能分享出去的最高等級；不能分享回 None。"""
-    if user is None or getattr(user, "is_active", True) is False:
+    if user is None or not getattr(user, "is_active", True):  # NULL 視為停用（fail-closed）
         return None
     if user.role == ADMIN_ROLE:
         return "full"

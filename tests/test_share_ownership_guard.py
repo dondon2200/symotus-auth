@@ -121,6 +121,14 @@ def test_inactive_user_cannot_share(db):
     assert shareable_level(db, reseller, CAM) is None
 
 
+def test_null_is_active_cannot_share(db):
+    """is_active 為 NULL 一律視為停用（fail-closed），與 get_current_user 的 is_active == True 一致。"""
+    reseller = _user(db, 1, "reseller")
+    _grant(db, reseller, reseller.id, "full")
+    reseller.is_active = None; db.commit()
+    assert shareable_level(db, reseller, CAM) is None
+
+
 # ── POST /invitations ───────────────────────────────────────────
 
 def test_reseller_cannot_invite_for_camera_without_grant(db):
