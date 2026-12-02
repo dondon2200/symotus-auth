@@ -31,6 +31,8 @@ CONFLICT_KINDS = {
     "granter_not_owner": "reseller 授權了不是自己負責的相機",
     "reseller_holds_foreign_camera": "reseller 持有別人授予的相機（新架構不允許）",
     "override_unknown_user": "人工指定的負責代理商帳號不存在或不是 reseller",
+    "role_org_mismatch": "帳號角色與所屬組織層級不一致",
+    "unknown_level": "授權等級不是已知的三種",
 }
 
 
@@ -59,6 +61,9 @@ class SyncReport:
 
     def as_dict(self) -> dict:
         return asdict(self)
+
+
+_ROLE_TIER = {"symotus_admin": "admin", "reseller": "reseller", "end_user": "end_user"}
 
 
 def _is_link(a: CameraAccess) -> bool:
@@ -92,8 +97,8 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
     admin_org = get_or_create_admin_org(db)
     if not had_admin:
         r.orgs_created += 1
-    users = {u.id: u for u in db.query(User).all()}
-    accesses = db.query(CameraAccess).all()
+    users = {u.id: u for u in db.query(User).order_by(User.id).all()}
+    accesses = db.query(CameraAccess).order_by(CameraAccess.id).all()
     by_user = defaultdict(list)
     for a in accesses:
         by_user[a.user_id].append(a)
@@ -109,7 +114,7 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
             r.orgs_created += 1
             set_member(db, u, org, "reseller.manager")
         elif u.role == "end_user":
-            direct = [a for a in by_user[u.id] if a.granted_by != u.id and not _is_link(a)]
+            direct = [a for a in by_user[u.id] if not _is_link(a)]
             if u.reseller_id is None and not direct:
                 continue  # 只靠連結取得相機（或什麼都沒有）→ 訪客
             org = create_org(db, u.full_name or u.username, "end_user")
@@ -119,13 +124,25 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
             continue
         r.members_set += 1
 
+    # 1b. 角色與組織層級不一致的帳號（管理員改過角色卻沒動 org_id）：回報並整個略過
+    tier_of = {o.id: o.tier for o in db.query(Organization).all()}
+    mismatched = set()
+    for u in users.values():
+        if not u.org_id:
+            continue
+        tier = tier_of.get(u.org_id)
+        if tier != _ROLE_TIER.get(u.role):
+            mismatched.add(u.id)
+            r.conflicts.append(Conflict("role_org_mismatch", None, u.id,
+                                        f"{u.username} role={u.role} org_tier={tier}"))
+
     # 2. 相機歸屬
     candidates = defaultdict(set)
     for a in accesses:
         if a.granted_by != a.user_id:
             continue
         u = users.get(a.user_id)
-        if u is None:
+        if u is None or u.id in mismatched:
             continue
         if u.role == "reseller":
             candidates[a.camera_id].add(u.org_id)
@@ -148,8 +165,9 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
 
     reseller_granted = {a.camera_id for a in accesses if a.granted_by != a.user_id
                         and getattr(users.get(a.granted_by), "role", None) == "reseller"}
+    manual = {o.camera_id for o in db.query(CameraOwnership).all() if o.source == "manual"}
     for cam in sorted({a.camera_id for a in accesses}):
-        if cam in overrides:
+        if cam in overrides or cam in manual:
             continue
         orgs = candidates.get(cam, set())
         if len(orgs) > 1:
@@ -174,9 +192,20 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
     want_customers: set = set()
     for a in accesses:
         if a.granted_by == a.user_id:
+            # end_user 自配對的舊列：新架構沒有對應，改由 admin 組織授權同等級，讓可見相機不變（§9）
+            u = users.get(a.user_id)
+            if (u is not None and u.role == "end_user" and u.id not in mismatched and u.org_id
+                    and not _is_link(a) and a.permission_level in LEVEL_ORDER
+                    and a.camera_id in owner_of and owner_of[a.camera_id] is None):
+                _keep_higher(want_grants, (a.camera_id, u.org_id), (a.permission_level, admin_org.id))
             continue
         u, g = users.get(a.user_id), users.get(a.granted_by)
         if u is None or g is None or u.role == "symotus_admin":
+            continue
+        if u.id in mismatched or g.id in mismatched:
+            continue
+        if a.permission_level not in LEVEL_ORDER:
+            r.conflicts.append(Conflict("unknown_level", a.camera_id, a.user_id, a.permission_level))
             continue
         if _is_link(a) or u.org_id is None:
             level = cap_level(a.permission_level, GUEST_MAX_LEVEL)
@@ -198,6 +227,14 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
             r.conflicts.append(Conflict("end_user_reshare", a.camera_id, u.id, f"{g.username} → {u.username}"))
             continue
         _keep_higher(want_grants, (a.camera_id, u.org_id), (a.permission_level, granter_org))
+
+    # reseller_id 指向的代理商也算客戶關係（沒有任何授權時也要有）
+    for u in users.values():
+        if u.role != "end_user" or u.id in mismatched or not u.org_id or u.reseller_id is None:
+            continue
+        rs = users.get(u.reseller_id)
+        if rs is not None and rs.role == "reseller" and rs.id not in mismatched and rs.org_id:
+            want_customers.add((rs.org_id, u.org_id))
 
     # 4. 套用（客戶關係要先於授權，grant_camera 會檢查）
     for reseller_org, eu_org in sorted(want_customers):
@@ -241,3 +278,8 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
             inv.org_id = u.org_id
             r.invitations_tagged += 1
     db.flush()
+    logger.info(
+        "權限同步完成：組織 +%d、成員 %d、歸屬 %d、客戶 +%d、授權 +%d/~%d/-%d、訪客 +%d/~%d/-%d、連結標記 %d、衝突 %d",
+        r.orgs_created, r.members_set, r.ownership_changed, r.customers_added,
+        r.grants_added, r.grants_updated, r.grants_revoked,
+        r.guests_added, r.guests_updated, r.guests_revoked, r.invitations_tagged, len(r.conflicts))

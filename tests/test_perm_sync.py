@@ -71,6 +71,8 @@ def test_idempotent(s, world):
     r = reconcile(s)
     assert snapshot() == first
     assert (r.orgs_created, r.grants_added, r.guests_added, r.grants_revoked) == (0, 0, 0, 0)
+    assert (r.grants_updated, r.guests_updated, r.ownership_changed, r.members_set,
+            r.invitations_tagged, r.customers_added) == (0, 0, 0, 0, 0, 0)
 
 
 def test_dry_run_writes_nothing(s, world):
@@ -128,8 +130,9 @@ def test_override_resolves_conflict_and_is_manual(s, world):
     assert not any(c.kind == "multiple_owners" for c in r.conflicts)
     own = s.get(CameraOwnership, 10)
     assert own.reseller_org_id == world["r1"].org_id and own.source == "manual"
-    reconcile(s)                                                # 之後的同步不覆寫
+    r2 = reconcile(s)                                           # 之後的同步不覆寫
     assert s.get(CameraOwnership, 10).source == "manual"
+    assert not any(c.kind == "multiple_owners" for c in r2.conflicts)
 
 
 def test_override_unknown_user_reported(s, world):
@@ -143,3 +146,41 @@ def test_invitations_tagged_with_org(s, world):
     s.commit()
     reconcile(s)
     assert s.query(CameraInvitation).filter_by(token="t1").one().org_id == world["r1"].org_id
+
+
+def test_role_org_mismatch_reported_and_skipped(s, world):
+    reconcile(s)
+    world["eu"].role = "reseller"                               # 只改角色、org 還是 end_user 組織
+    s.commit()
+    r = reconcile(s)                                            # 不可拋例外
+    assert any(c.kind == "role_org_mismatch" and c.user_id == world["eu"].id for c in r.conflicts)
+    assert s.get(CameraOwnership, 10).reseller_org_id == world["r1"].org_id
+    guests = {(g.user_id, g.camera_id): g.level for g in s.query(GuestGrant).filter(GuestGrant.revoked_at.is_(None))}
+    assert guests == {(world["guest"].id, 10): "stream_only", (world["vip"].id, 11): "photos_stream"}
+
+
+def test_end_user_self_paired_camera_kept_visible(s, world):
+    eu3 = add_user(s, 8, "end_user", username="selfpair")
+    add_access(s, 50, eu3, eu3.id, "full")
+    r = reconcile(s)
+    s.refresh(eu3)
+    assert eu3.org_id is not None
+    assert any(c.kind == "end_user_self_grant" for c in r.conflicts)
+    assert s.get(CameraOwnership, 50).reseller_org_id is None
+    admin_org = s.query(Organization).filter_by(tier="admin").one()
+    g = s.query(CameraGrant).filter_by(camera_id=50, org_id=eu3.org_id).filter(CameraGrant.revoked_at.is_(None)).one()
+    assert g.level == "full" and g.granted_by_org_id == admin_org.id
+
+
+def test_reseller_id_creates_customer_link(s, world):
+    eu4 = add_user(s, 9, "end_user", username="viaid", reseller_id=world["r2"].id)
+    reconcile(s)
+    s.refresh(eu4)
+    assert s.query(ResellerCustomer).filter_by(reseller_org_id=world["r2"].org_id,
+                                               end_user_org_id=eu4.org_id).count() == 1
+
+
+def test_unknown_level_reported_not_crash(s, world):
+    add_access(s, 13, world["eu"], world["admin"].id, "admin")
+    r = reconcile(s)
+    assert any(c.kind == "unknown_level" and c.camera_id == 13 for c in r.conflicts)
