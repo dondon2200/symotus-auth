@@ -1,4 +1,5 @@
 """搬遷前後可見相機對照（規格 §5 執行順序 1、§9 驗收）。"""
+import importlib.util
 import os
 import pathlib
 import subprocess
@@ -6,6 +7,9 @@ import sys
 
 import pytest
 
+import database
+import permissions.report
+from models import Organization
 from permissions.report import visibility_report
 from permissions.sync import reconcile
 from tests.perm_helpers import make_factory, add_user, add_access
@@ -47,3 +51,90 @@ def test_cli_help_runs():
                          capture_output=True, text=True, cwd=root,
                          env=dict(os.environ, DATABASE_URL="sqlite://", JWT_SECRET="x"))
     assert out.returncode == 0 and "--apply" in out.stdout
+
+
+def _load_cli():
+    path = pathlib.Path(__file__).resolve().parent.parent / "scripts" / "migrate_to_orgs.py"
+    spec = importlib.util.spec_from_file_location("migrate_to_orgs", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+cli = _load_cli()
+
+
+def _csv(tmp_path, text, name="owners.csv"):
+    p = tmp_path / name
+    p.write_bytes(text.encode("utf-8"))
+    return str(p)
+
+
+def test_overrides_accept_bom_and_blank_rows_and_direct(tmp_path):
+    p = _csv(tmp_path, "\ufeffcamera_id,reseller_username\r\n10, bob \r\n,\r\n11, DIRECT \r\n12,\r\n")
+    assert cli._load_overrides(p) == {10: "bob", 11: None, 12: None}
+
+
+def test_overrides_non_numeric_id_reports_line(tmp_path):
+    p = _csv(tmp_path, "camera_id,reseller_username\n10,bob\nabc,bob\n")
+    with pytest.raises(ValueError, match="第 3 行"):
+        cli._load_overrides(p)
+
+
+def test_overrides_non_positive_id_rejected(tmp_path):
+    p = _csv(tmp_path, "camera_id,reseller_username\n0,bob\n")
+    with pytest.raises(ValueError, match="正整數"):
+        cli._load_overrides(p)
+
+
+def test_overrides_duplicate_id_rejected(tmp_path):
+    p = _csv(tmp_path, "camera_id,reseller_username\n10,bob\n10,amy\n")
+    with pytest.raises(ValueError, match="重複"):
+        cli._load_overrides(p)
+
+
+def test_overrides_missing_header_rejected(tmp_path):
+    p = _csv(tmp_path, "id,name\n10,bob\n")
+    with pytest.raises(ValueError, match="缺少 camera_id 欄位"):
+        cli._load_overrides(p)
+
+
+def test_main_bad_overrides_returns_2(tmp_path):
+    p = _csv(tmp_path, "camera_id,reseller_username\nabc,bob\n")
+    assert cli.main(["--overrides", p, "--out", str(tmp_path)]) == 2
+
+
+@pytest.fixture()
+def cli_db(monkeypatch):
+    factory = make_factory()
+    monkeypatch.setattr(database, "SessionLocal", factory)
+    with factory() as seed:
+        add_user(seed, 1, "symotus_admin")
+        r = add_user(seed, 2, "reseller")
+        add_access(seed, 10, r, r.id)
+    return factory
+
+
+def _org_count(factory):
+    with factory() as db:
+        return db.query(Organization).count()
+
+
+def test_main_dry_run_does_not_write(cli_db, tmp_path):
+    assert cli.main(["--out", str(tmp_path / "a")]) == 0
+    assert _org_count(cli_db) == 0
+    assert (tmp_path / "a" / "visibility_diff.csv").exists()
+
+
+def test_main_apply_writes_orgs(cli_db, tmp_path):
+    assert cli.main(["--apply", "--out", str(tmp_path / "b")]) == 0
+    assert _org_count(cli_db) == 2
+
+
+def test_main_apply_rolls_back_on_error(cli_db, tmp_path, monkeypatch):
+    def boom(db):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(permissions.report, "visibility_report", boom)
+    with pytest.raises(RuntimeError):
+        cli.main(["--apply", "--out", str(tmp_path / "c")])
+    assert _org_count(cli_db) == 0
