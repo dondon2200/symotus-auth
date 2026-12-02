@@ -1,0 +1,72 @@
+"""組織制權限的管理 API（子專案 2）：模式開關、差異清單、手動同步、可見相機對照。限 symotus_admin。"""
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from audit import log_action
+from auth import require_role
+from database import get_db
+from models import PermissionDiff, User
+from permissions import settings as perm_settings
+from permissions.report import visibility_report
+from permissions.sync import reconcile
+
+router = APIRouter(prefix="/admin/permissions", tags=["permissions"])
+ADMIN = require_role("symotus_admin")
+
+
+class EngineBody(BaseModel):
+    mode: str
+
+
+@router.get("/engine")
+def get_engine(_: User = Depends(ADMIN)):
+    return {"mode": perm_settings.get_engine_mode(), "modes": list(perm_settings.ENGINE_MODES)}
+
+
+@router.put("/engine")
+def put_engine(body: EngineBody, db: Session = Depends(get_db), user: User = Depends(ADMIN)):
+    try:
+        perm_settings.set_engine_mode(db, body.mode, by=user.id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    log_action(db, user, "permission.engine", "permission_settings", None, f"mode={body.mode}")
+    db.commit()
+    return {"mode": body.mode}
+
+
+_KIND_FILTER = {
+    "looser": (PermissionDiff.legacy_result == "deny", PermissionDiff.new_result == "allow"),
+    "stricter": (PermissionDiff.legacy_result == "allow", PermissionDiff.new_result == "deny"),
+    "error": (PermissionDiff.new_result == "error",),
+}
+
+
+@router.get("/diffs")
+def list_diffs(kind: Literal["looser", "stricter", "error"] = "looser",
+               limit: int = Query(200, ge=1, le=1000),
+               db: Session = Depends(get_db), _: User = Depends(ADMIN)):
+    rows = (db.query(PermissionDiff).filter(*_KIND_FILTER[kind])
+            .order_by(PermissionDiff.last_seen_at.desc(), PermissionDiff.id.desc()).limit(limit).all())
+    return [{"id": r.id, "user_id": r.user_id, "camera_id": r.camera_id, "action": r.action,
+             "path": r.path, "legacy_result": r.legacy_result, "new_result": r.new_result,
+             "reason": r.reason, "hits": r.hits,
+             "first_seen_at": r.first_seen_at.isoformat() if r.first_seen_at else None,
+             "last_seen_at": r.last_seen_at.isoformat() if r.last_seen_at else None} for r in rows]
+
+
+@router.post("/sync")
+def run_sync(dry_run: bool = True, db: Session = Depends(get_db), user: User = Depends(ADMIN)):
+    report = reconcile(db, dry_run=dry_run)
+    if not dry_run:
+        log_action(db, user, "permission.sync", "organizations", None,
+                   f"orgs={report.orgs_created} grants+={report.grants_added} conflicts={len(report.conflicts)}")
+        db.commit()
+    return report.as_dict()
+
+
+@router.get("/visibility")
+def get_visibility(db: Session = Depends(get_db), _: User = Depends(ADMIN)):
+    return visibility_report(db)

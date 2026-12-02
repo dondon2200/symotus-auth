@@ -58,6 +58,9 @@ def create_access_token(user: User, db: Session) -> str:
         "engineering_mode": bool(user.engineering_mode),
         # 可讀取全部縮時影片（帳號旗標；後端 /jobs 讀路徑也認這個欄位，不是純畫面）
         "jobs_view_all": bool(user.jobs_view_all),
+        # 組織制權限（子專案 2）：前端之後用來決定畫面；子專案 3 之前後端閘門不讀這兩個 claim
+        "org_id": user.org_id,
+        "job_role": user.job_role,
         "exp": datetime.utcnow() + timedelta(minutes=settings.JWT_EXPIRE_MINUTES),
     }
     return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)

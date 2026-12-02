@@ -8,6 +8,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 _JOB_SYNC_TASK = None  # 縮時任務背景同步（services/job_notifier），同樣要持強引用
+_PERMISSION_SYNC_TASK = None  # 組織制權限同步（影子模式才實際執行），同樣要持強引用
 _BILLING_TASK = None  # 模組層級，避免 asyncio.create_task 的回傳值被 GC 回收後任務無聲消失
 
 app = FastAPI(
@@ -383,6 +384,10 @@ async def startup():
             from services.job_notifier import start_job_sync_loop
             global _JOB_SYNC_TASK
             _JOB_SYNC_TASK = asyncio.create_task(start_job_sync_loop())
+            # 組織制權限：影子模式期間每小時從舊表同步（legacy 模式下迴圈空轉）
+            from permissions.sync import start_permission_sync_loop
+            global _PERMISSION_SYNC_TASK
+            _PERMISSION_SYNC_TASK = asyncio.create_task(start_permission_sync_loop())
             break
         except Exception as e:
             logger.warning(f"DB not ready: {e}")
@@ -406,12 +411,13 @@ async def shutdown():
         logger.warning(f"shutdown_gdrive_jobs: {e}")
 
 
-from routers import auth, invites, users, support, admin, jobs, cameras, line_webhook, invitations, public_camera, billing, line_bind, role_policy_api, access_requests
+from routers import auth, invites, users, support, admin, jobs, cameras, line_webhook, invitations, public_camera, billing, line_bind, role_policy_api, access_requests, permission_admin
 app.include_router(auth.router)
 app.include_router(invites.router)
 app.include_router(users.router)
 app.include_router(users.users_router)
 app.include_router(support.router)
+app.include_router(permission_admin.router)
 app.include_router(admin.router)
 app.include_router(role_policy_api.router)
 app.include_router(jobs.router)

@@ -13,6 +13,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
+from database import SessionLocal
 from models import (CameraAccess, CameraGrant, CameraInvitation, CameraOwnership, GuestGrant,
                     Organization, User)
 from permissions.catalog import GUEST_MAX_LEVEL, LEVEL_ORDER, cap_level
@@ -304,3 +305,32 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
             inv.org_id = u.org_id
             r.invitations_tagged += 1
     db.flush()
+
+
+SYNC_INTERVAL_SECONDS = 3600
+
+# 每小時同步會跑一段較長的交易，不能用 permissions.settings.session_factory：
+# 那是只給影子比對與模式讀取用的 2 連線小池（逾時 0.5 秒），同步佔住會餓死正在服務的請求。
+# 這裡改用主連線池；測試時以 monkeypatch 換成測試用 factory。
+sync_session_factory = SessionLocal
+
+
+def sync_once() -> Optional[SyncReport]:
+    """影子模式才同步（實作調整 4）；legacy 模式等人工跑過搬遷腳本、確認報表後才開始。"""
+    from permissions import settings as perm_settings
+    if perm_settings.get_engine_mode() != "shadow":
+        return None
+    with sync_session_factory() as db:
+        report = reconcile(db)
+    if report.conflicts:
+        logger.warning("permission sync：%d 筆衝突待人工處理", len(report.conflicts))
+    return report
+
+
+async def start_permission_sync_loop() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(sync_once)
+        except Exception:
+            logger.exception("permission sync 失敗")
+        await asyncio.sleep(SYNC_INTERVAL_SECONDS)
