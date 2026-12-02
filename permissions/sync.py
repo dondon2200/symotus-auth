@@ -106,7 +106,7 @@ def reconcile(db: Session, *, dry_run: bool = False,
 
 def _try_sync_lock(db: Session) -> bool:
     """取得交易層級 advisory lock（commit／rollback 時自動釋放）。SQLite 沒有，直接視為取得。"""
-    if db.bind.dialect.name != "postgresql":
+    if db.get_bind().dialect.name != "postgresql":
         return True
     return bool(db.execute(text("SELECT pg_try_advisory_xact_lock(:k)"),
                            {"k": SYNC_ADVISORY_LOCK_KEY}).scalar())

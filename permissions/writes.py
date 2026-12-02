@@ -37,7 +37,7 @@ def create_org(db: Session, name: str, tier: str, created_by: Optional[int] = No
 
 
 def get_or_create_admin_org(db: Session) -> Organization:
-    org = db.query(Organization).filter(Organization.tier == "admin").first()
+    org = db.query(Organization).filter(Organization.tier == "admin").order_by(Organization.id).first()
     return org or create_org(db, ADMIN_ORG_NAME, "admin")
 
 

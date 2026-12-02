@@ -138,3 +138,13 @@ def test_main_apply_rolls_back_on_error(cli_db, tmp_path, monkeypatch):
     with pytest.raises(RuntimeError):
         cli.main(["--apply", "--out", str(tmp_path / "c")])
     assert _org_count(cli_db) == 0
+
+
+def test_main_returns_3_when_sync_lock_held(cli_db, tmp_path, monkeypatch, capsys):
+    import permissions.sync
+    monkeypatch.setattr(permissions.sync, "_try_sync_lock", lambda db: False)
+    out = tmp_path / "d"
+    assert cli.main(["--apply", "--out", str(out)]) == 3
+    assert _org_count(cli_db) == 0
+    assert "另一個同步正在執行" in capsys.readouterr().err
+    assert not (out / "conflicts.csv").exists()

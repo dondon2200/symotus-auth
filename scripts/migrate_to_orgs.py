@@ -68,6 +68,10 @@ def main(argv=None) -> int:
         try:
             _reconcile(db, report, overrides or {})
             diff = visibility_report(db)
+            if any(c.kind == "sync_in_progress" for c in report.conflicts):
+                db.rollback()
+                print("另一個同步正在執行，本次未寫入任何資料", file=sys.stderr)
+                return 3
             if args.apply:
                 db.commit()
             else:

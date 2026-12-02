@@ -93,3 +93,13 @@ def test_jwt_has_org_claims(env):
     payload = jwt.decode(create_access_token(env["reseller"], s), settings.JWT_SECRET,
                          algorithms=[settings.JWT_ALGORITHM])
     assert (payload["org_id"], payload["job_role"]) == (50, "reseller.manager")
+
+
+def test_sync_409_when_lock_held(env, monkeypatch):
+    monkeypatch.setattr(permissions.sync, "_try_sync_lock", lambda db: False)
+    r = env["c"].post("/admin/permissions/sync?dry_run=false", headers=env["hdr"](env["admin"]))
+    assert r.status_code == 409
+    env["s"].expire_all()
+    assert env["s"].query(Organization).count() == 0
+    from models import AuditLog
+    assert env["s"].query(AuditLog).filter_by(action="permission.sync").count() == 0

@@ -60,6 +60,8 @@ def list_diffs(kind: Literal["looser", "stricter", "error"] = "looser",
 @router.post("/sync")
 def run_sync(dry_run: bool = True, db: Session = Depends(get_db), user: User = Depends(ADMIN)):
     report = reconcile(db, dry_run=dry_run)
+    if any(c.kind == "sync_in_progress" for c in report.conflicts):
+        raise HTTPException(409, "另一個同步正在執行，請稍後再試")
     if not dry_run:
         log_action(db, user, "permission.sync", "organizations", None,
                    f"orgs={report.orgs_created} grants+={report.grants_added} conflicts={len(report.conflicts)}")
