@@ -106,6 +106,24 @@ def test_customer_and_guest_take_union(w):
     assert _allowed(w["s"], viewer) == {"view", "stream", "download"}
 
 
+def test_customer_role_mismatch_still_allows_guest_path(w):
+    # 客戶路徑因職務不符被跳過，不應擋掉同一人的訪客路徑
+    grant_camera(w["s"], CAM, w["eu"].id, w["r1"].id, "full"); w["s"].commit()
+    u = w["person"](1, w["eu"], "end_user.manager")
+    u.job_role = "reseller.manager"; w["s"].commit()
+    grant_guest(w["s"], CAM, u.id, "photos_stream"); w["s"].commit()
+    d = can(w["s"], u, "view", CAM)
+    assert d.allowed and d.relation == "guest"
+    assert can(w["s"], u, "settings", CAM).allowed is False
+
+
+def test_customer_role_mismatch_without_guest_denied(w):
+    grant_camera(w["s"], CAM, w["eu"].id, w["r1"].id, "full"); w["s"].commit()
+    u = w["person"](1, w["eu"], "end_user.manager")
+    u.job_role = "reseller.manager"; w["s"].commit()
+    assert can(w["s"], u, "view", CAM).reason == "job_role_mismatch"
+
+
 # ── 硬規則：就算權限表被調寬也擋得住 ──────────────────────────
 
 def _widen(s, job_role, action):
@@ -150,6 +168,12 @@ def test_missing_org_denied(w):
 def test_inactive_user_denied(w):
     mgr = w["person"](1, w["r1"], "reseller.manager")
     mgr.is_active = False; w["s"].commit()
+    assert can(w["s"], mgr, "view", CAM).reason == "user_inactive"
+
+
+def test_null_is_active_denied(w):
+    mgr = w["person"](1, w["r1"], "reseller.manager")
+    mgr.is_active = None; w["s"].commit()
     assert can(w["s"], mgr, "view", CAM).reason == "user_inactive"
 
 

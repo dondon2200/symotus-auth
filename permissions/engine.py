@@ -56,7 +56,7 @@ def _active_guest(db: Session, camera_id: int, user_id: int) -> Optional[GuestGr
 
 def _check_user_and_org(db: Session, user: Optional[User]):
     """回傳 (org, 拒絕原因)。原因為 None 表示帳號與組織狀態正常。"""
-    if user is None or getattr(user, "is_active", True) is False:
+    if user is None or not user.is_active:  # NULL 也視為停用（fail-closed）
         return None, "user_inactive"
     org = _org_of(db, user)
     if user.org_id and org is None:
@@ -88,18 +88,20 @@ def can(db: Session, user: Optional[User], action: str, camera_id: int) -> Decis
 
     # 有上限的路徑：客戶授權（職務 ∩ 授權等級）、訪客授權（固定三項 ∩ 授權等級），任一條放行即可
     paths = []
+    customer_mismatch = False
     if org is not None and org.tier == "end_user":
         g = _active_org_grant(db, camera_id, org.id)
         if g is not None:
             acts = _member_actions(db, user, org)
             if acts is None:
-                return _deny("job_role_mismatch", "customer")
-            paths.append(("customer", acts & LEVEL_ACTIONS.get(g.level, frozenset())))
+                customer_mismatch = True  # 只跳過客戶路徑，不擋訪客路徑（兩條路徑取聯集）
+            else:
+                paths.append(("customer", acts & LEVEL_ACTIONS.get(g.level, frozenset())))
     gg = _active_guest(db, camera_id, user.id)
     if gg is not None:
         paths.append(("guest", GUEST_ACTIONS & LEVEL_ACTIONS.get(gg.level, frozenset())))
     if not paths:
-        return _deny("no_relation")
+        return _deny("job_role_mismatch", "customer") if customer_mismatch else _deny("no_relation")
     if action == "device":
         return _deny("device_hard_rule", paths[0][0])
     if action == "engineering":
