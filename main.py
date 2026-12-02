@@ -199,6 +199,20 @@ async def startup():
                 except Exception as e:
                     conn.rollback()
                     logger.warning(f"schema migration 補欄位失敗（略過，可能是權限不足或鎖表）：{e}")
+            # 組織制權限（2026-12-02，子專案 2）：新表由 create_all 建立，既有表補欄位
+            with engine.connect() as conn:
+                try:
+                    for stmt in (
+                        "ALTER TABLE users ADD COLUMN IF NOT EXISTS org_id INTEGER",
+                        "ALTER TABLE users ADD COLUMN IF NOT EXISTS job_role VARCHAR",
+                        "ALTER TABLE camera_invitations ADD COLUMN IF NOT EXISTS org_id INTEGER",
+                        "CREATE INDEX IF NOT EXISTS ix_users_org_id ON users (org_id)",
+                    ):
+                        conn.execute(text(stmt))
+                    conn.commit()
+                except Exception as e:
+                    conn.rollback()
+                    logger.warning(f"schema migration 補欄位失敗（略過，可能是權限不足或鎖表）：{e}")
 
             # 補上 gdrive_jobs 新流程欄位（OAuth + Picker）並放寬 folder_url
             with engine.connect() as conn:

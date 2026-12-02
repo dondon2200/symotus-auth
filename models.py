@@ -24,6 +24,9 @@ class User(Base):
     # 續傳別人的任務（routers/jobs.py 的 _scope_for_read）。admin 在帳號管理切換，
     # 寫進 JWT 與 /auth/me。設計：symotus-frontend docs/superpowers/specs/2026-10-26-jobs-view-all-flag-design.md
     jobs_view_all = Column(Boolean, nullable=False, default=False, server_default="false")
+    # 組織制權限（spec 2026-12-02-org-permission-model-design.md）：NULL = 訪客，不屬於任何組織
+    org_id = Column(Integer, ForeignKey("organizations.id"), nullable=True, index=True)
+    job_role = Column(String, nullable=True)  # 例 reseller.installer；org_id 為 NULL 時也必須是 NULL
     reseller_id = Column(Integer, ForeignKey("users.id"), nullable=True)  # end_user -> reseller
     created_by = Column(Integer, ForeignKey("users.id"), nullable=True)
 
@@ -327,6 +330,7 @@ class CameraInvitation(Base):
     invitee_email = Column(String, nullable=True)                                   # 指定對象；有值則建帳與接受都須為此 email
     signup_limit = Column(Integer, nullable=True)                                   # 可自助建帳人數上限；NULL 視為 10
     signup_count = Column(Integer, default=0, nullable=False, server_default="0")   # 已自助建帳人數
+    org_id = Column(Integer, nullable=True)  # 連結屬於哪個組織（組織制權限；發連結者離職連結不跟著消失）
 
 
 class CameraAccessRequest(Base):
@@ -507,3 +511,124 @@ class BillingSetting(Base):
     key = Column(String, primary_key=True)
     value = Column(Text, nullable=True)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+# ── 組織制權限（spec 2026-12-02-org-permission-model-design.md §3）──────────────
+# 寫入一律走 permissions/writes.py，router 不直接寫這幾張表。
+
+class Organization(Base):
+    """組織：admin（Symotus 本身，只有一個）／reseller（代理商）／end_user（客戶公司）。"""
+    __tablename__ = "organizations"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, nullable=False)
+    tier = Column(String, nullable=False, index=True)           # admin | reseller | end_user
+    status = Column(String, nullable=False, default="active")   # active | disabled
+    merged_into_id = Column(Integer, ForeignKey("organizations.id"), nullable=True)  # 合併後指向存續組織
+    created_at = Column(DateTime, default=datetime.utcnow)
+    created_by = Column(Integer, nullable=True)
+
+
+class JobRolePermission(Base):
+    """職務 × 動作的勾選（目錄在 permissions/catalog.py；seed 只補缺列、不覆寫 admin 調整值）。"""
+    __tablename__ = "job_role_permissions"
+    __table_args__ = (UniqueConstraint("job_role", "action", name="uq_job_role_action"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    tier = Column(String, nullable=False)
+    job_role = Column(String, nullable=False, index=True)
+    action = Column(String, nullable=False)
+    allowed = Column(Boolean, nullable=False, default=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_by = Column(Integer, nullable=True)
+
+
+class CameraOwnership(Base):
+    """相機的負責代理商（一台一列）。reseller_org_id 為 NULL = admin 直營。"""
+    __tablename__ = "camera_ownership"
+
+    camera_id = Column(Integer, primary_key=True)
+    reseller_org_id = Column(Integer, ForeignKey("organizations.id"), nullable=True, index=True)
+    source = Column(String, nullable=False, default="sync")  # sync | manual（manual 不被自動同步覆寫）
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_by = Column(Integer, nullable=True)
+
+
+class CameraGrant(Base):
+    """跨組織授權：負責代理商或 admin → end_user 組織，level 是上限。"""
+    __tablename__ = "camera_grants"
+    __table_args__ = (
+        Index("uq_camera_grants_active", "camera_id", "org_id", unique=True,
+              postgresql_where=text("revoked_at IS NULL"),
+              sqlite_where=text("revoked_at IS NULL")),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    camera_id = Column(Integer, nullable=False, index=True)
+    org_id = Column(Integer, ForeignKey("organizations.id"), nullable=False, index=True)
+    granted_by_org_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    level = Column(String, nullable=False)  # stream_only | photos_stream | full
+    created_by = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    revoked_at = Column(DateTime, nullable=True)
+    revoke_reason = Column(String, nullable=True)
+
+
+class GuestGrant(Base):
+    """訪客授權（透過分享連結）：綁個人帳號，最高 photos_stream，實際只給 view／stream／download。"""
+    __tablename__ = "guest_grants"
+    __table_args__ = (
+        Index("uq_guest_grants_active", "camera_id", "user_id", unique=True,
+              postgresql_where=text("revoked_at IS NULL"),
+              sqlite_where=text("revoked_at IS NULL")),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    camera_id = Column(Integer, nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    invitation_id = Column(Integer, nullable=True)
+    level = Column(String, nullable=False)  # stream_only | photos_stream
+    created_at = Column(DateTime, default=datetime.utcnow)
+    revoked_at = Column(DateTime, nullable=True)
+    revoke_reason = Column(String, nullable=True)
+
+
+class ResellerCustomer(Base):
+    """代理商可以看見、可以授權的客戶組織（D11：代理商之間看不到彼此的客戶）。"""
+    __tablename__ = "reseller_customers"
+    __table_args__ = (UniqueConstraint("reseller_org_id", "end_user_org_id", name="uq_reseller_customer"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    reseller_org_id = Column(Integer, ForeignKey("organizations.id"), nullable=False, index=True)
+    end_user_org_id = Column(Integer, ForeignKey("organizations.id"), nullable=False, index=True)
+    created_by = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class PermissionDiff(Base):
+    """影子比對：新舊規則結果不同的紀錄。camera_id=0 代表組織層級動作。hits 是下限（節流期間的次數可能漏記）。"""
+    __tablename__ = "permission_diffs"
+    __table_args__ = (UniqueConstraint("user_id", "camera_id", "action", "legacy_result", "new_result",
+                                       name="uq_permission_diff_key"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    camera_id = Column(Integer, nullable=False, default=0)
+    action = Column(String, nullable=False)
+    path = Column(String, nullable=True)
+    legacy_result = Column(String, nullable=False)  # allow | deny
+    new_result = Column(String, nullable=False)     # allow | deny | error
+    reason = Column(Text, nullable=True)
+    first_seen_at = Column(DateTime, default=datetime.utcnow)
+    last_seen_at = Column(DateTime, default=datetime.utcnow)
+    hits = Column(Integer, nullable=False, default=1)
+
+
+class PermissionSetting(Base):
+    """組織制權限的設定（key/value）。目前只有 engine_mode。"""
+    __tablename__ = "permission_settings"
+
+    key = Column(String, primary_key=True)
+    value = Column(String, nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_by = Column(Integer, nullable=True)
