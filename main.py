@@ -356,6 +356,14 @@ async def startup():
                     seed_role_policies(_s)
             except Exception as e:
                 logger.warning(f"seed_role_policies: {e}")
+            # 種子組織制職務權限（缺列才補，不覆蓋既有調整；子專案 2）
+            try:
+                from database import SessionLocal
+                from permissions.catalog import seed_job_role_permissions
+                with SessionLocal() as _s:
+                    seed_job_role_permissions(_s)
+            except Exception as e:
+                logger.warning(f"seed_job_role_permissions: {e}")
             # 回收上一個進程留下的 GDrive 下載孤兒（部署／SIGKILL 會讓它們永遠停在
             # downloading）。必須在開放流量前做，否則使用者會看到永遠不動的進度條。
             try:
