@@ -155,8 +155,34 @@ def test_role_org_mismatch_reported_and_skipped(s, world):
     r = reconcile(s)                                            # 不可拋例外
     assert any(c.kind == "role_org_mismatch" and c.user_id == world["eu"].id for c in r.conflicts)
     assert s.get(CameraOwnership, 10).reseller_org_id == world["r1"].org_id
+    # 凍結：不符帳號的授權不被撤銷
+    for cam in (10, 12):
+        g = s.query(CameraGrant).filter_by(camera_id=cam, org_id=world["eu"].org_id).one()
+        assert g.revoked_at is None
+    assert (r.grants_revoked, r.guests_revoked) == (0, 0)
     guests = {(g.user_id, g.camera_id): g.level for g in s.query(GuestGrant).filter(GuestGrant.revoked_at.is_(None))}
     assert guests == {(world["guest"].id, 10): "stream_only", (world["vip"].id, 11): "photos_stream"}
+
+
+def test_mismatched_reseller_cameras_frozen(s, world):
+    reconcile(s)
+    yi_org = world["r2"].org_id
+    world["r2"].role = "end_user"                               # org 仍是 reseller 組織
+    s.commit()
+    r = reconcile(s)
+    assert any(c.kind == "role_org_mismatch" and c.user_id == world["r2"].id for c in r.conflicts)
+    assert s.get(CameraOwnership, 11).reseller_org_id == yi_org
+    g = s.query(GuestGrant).filter_by(camera_id=11, user_id=world["vip"].id).one()
+    assert g.revoked_at is None
+    assert r.guests_revoked == 0
+
+
+def test_override_to_mismatched_user_does_not_crash(s, world):
+    reconcile(s)
+    world["eu"].role = "reseller"
+    s.commit()
+    r = reconcile(s, overrides={11: "builder"})
+    assert any(c.kind == "override_unknown_user" and c.camera_id == 11 for c in r.conflicts)
 
 
 def test_end_user_self_paired_camera_kept_visible(s, world):

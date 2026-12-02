@@ -89,6 +89,12 @@ def reconcile(db: Session, *, dry_run: bool = False,
     except Exception:
         db.rollback()
         raise
+    logger.info(
+        "權限同步完成（dry_run=%s）：組織 +%d、成員 %d、歸屬 %d、客戶 +%d、授權 +%d/~%d/-%d、訪客 +%d/~%d/-%d、連結標記 %d、衝突 %d",
+        dry_run, report.orgs_created, report.members_set, report.ownership_changed, report.customers_added,
+        report.grants_added, report.grants_updated, report.grants_revoked,
+        report.guests_added, report.guests_updated, report.guests_revoked,
+        report.invitations_tagged, len(report.conflicts))
     return report
 
 
@@ -137,6 +143,8 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
                                         f"{u.username} role={u.role} org_tier={tier}"))
 
     # 2. 相機歸屬
+    frozen_cams = {a.camera_id for a in accesses
+                   if a.granted_by == a.user_id and a.user_id in mismatched}
     candidates = defaultdict(set)
     for a in accesses:
         if a.granted_by != a.user_id:
@@ -159,15 +167,20 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
             if ou is None or ou.role != "reseller" or not ou.org_id:
                 r.conflicts.append(Conflict("override_unknown_user", cam, None, f"找不到 reseller 帳號 {uname}"))
                 continue
+            if ou.id in mismatched:
+                r.conflicts.append(Conflict("override_unknown_user", cam, ou.id,
+                                            f"帳號 {uname} 角色與組織層級不符（role/org mismatch），暫不指定"))
+                continue
             org_id = ou.org_id
         if set_ownership(db, cam, org_id, source="manual"):
             r.ownership_changed += 1
 
     reseller_granted = {a.camera_id for a in accesses if a.granted_by != a.user_id
+                        and a.granted_by not in mismatched
                         and getattr(users.get(a.granted_by), "role", None) == "reseller"}
     manual = {o.camera_id for o in db.query(CameraOwnership).all() if o.source == "manual"}
     for cam in sorted({a.camera_id for a in accesses}):
-        if cam in overrides or cam in manual:
+        if cam in overrides or cam in manual or cam in frozen_cams:
             continue
         orgs = candidates.get(cam, set())
         if len(orgs) > 1:
@@ -190,6 +203,8 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
     want_grants: dict = {}     # (camera_id, org_id) -> (level, granter_org_id)
     want_guests: dict = {}     # (camera_id, user_id) -> (level, invitation_id)
     want_customers: set = set()
+    frozen_grants: set = set()   # (camera_id, org_id)：涉及不符帳號，不新增也不撤銷
+    frozen_guests: set = set()   # (camera_id, user_id)
     for a in accesses:
         if a.granted_by == a.user_id:
             # end_user 自配對的舊列：新架構沒有對應，改由 admin 組織授權同等級，讓可見相機不變（§9）
@@ -203,6 +218,9 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
         if u is None or g is None or u.role == "symotus_admin":
             continue
         if u.id in mismatched or g.id in mismatched:
+            if u.org_id:
+                frozen_grants.add((a.camera_id, u.org_id))
+            frozen_guests.add((a.camera_id, u.id))
             continue
         if a.permission_level not in LEVEL_ORDER:
             r.conflicts.append(Conflict("unknown_level", a.camera_id, a.user_id, a.permission_level))
@@ -252,7 +270,7 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
             grant_camera(db, cam, org_id, granter_org, level)
             r.grants_updated += 1
     for key, cur in active.items():
-        if key not in want_grants:
+        if key not in want_grants and key not in frozen_grants:
             revoke_grant(db, cur, "legacy_removed")
             r.grants_revoked += 1
 
@@ -267,7 +285,7 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
             grant_guest(db, cam, user_id, level, inv_id)
             r.guests_updated += 1
     for key, cur in active_guests.items():
-        if key not in want_guests:
+        if key not in want_guests and key not in frozen_guests:
             revoke_guest(db, cur, "legacy_removed")
             r.guests_revoked += 1
 
@@ -278,8 +296,3 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
             inv.org_id = u.org_id
             r.invitations_tagged += 1
     db.flush()
-    logger.info(
-        "權限同步完成：組織 +%d、成員 %d、歸屬 %d、客戶 +%d、授權 +%d/~%d/-%d、訪客 +%d/~%d/-%d、連結標記 %d、衝突 %d",
-        r.orgs_created, r.members_set, r.ownership_changed, r.customers_added,
-        r.grants_added, r.grants_updated, r.grants_revoked,
-        r.guests_added, r.guests_updated, r.guests_revoked, r.invitations_tagged, len(r.conflicts))
