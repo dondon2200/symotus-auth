@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import HTTPException
+from sqlalchemy.exc import DBAPIError, TimeoutError as SATimeoutError
 
 import permissions.settings as perm_settings
 from models import PermissionDiff, User
@@ -23,13 +24,17 @@ logger = logging.getLogger(__name__)
 
 THROTTLE_SECONDS = 3600
 MAX_THROTTLE_KEYS = 5000
+PRUNE_INTERVAL = 60
+_last_prune_at = float("-inf")
 _lock = threading.Lock()
 _last_written: dict = {}
 _pending: dict = {}
 
 
 def reset_throttle() -> None:
+    global _last_prune_at
     with _lock:
+        _last_prune_at = float("-inf")
         _last_written.clear()
         _pending.clear()
 
@@ -48,9 +53,16 @@ def compare(user_id: int, action: str, camera_id: Optional[int], legacy_allowed:
     try:
         with perm_settings.session_factory() as s:
             try:
+                s.connection()  # 先取連線：連不上（含連線池逾時）不是規則問題，不記錄
+            except Exception as e:
+                logger.warning("permission shadow 取不到連線，略過比對：%s", type(e).__name__)
+                return
+            try:
                 d = _evaluate(s, user_id, action, camera_id, target_org_id)
                 new_result = "allow" if d.allowed else "deny"
                 reason = f"{d.relation or '-'}:{d.reason}"
+            except (DBAPIError, SATimeoutError):
+                raise  # 資料庫問題不是規則錯誤，交給外層記 log
             except Exception as e:  # 新規則出錯：以舊規則為準，只記一筆
                 s.rollback()
                 new_result, reason = "error", f"{type(e).__name__}: {e}"[:500]
@@ -63,35 +75,42 @@ def compare(user_id: int, action: str, camera_id: Optional[int], legacy_allowed:
 
 
 def _record(s, user_id, camera_id, action, path, legacy_result, new_result, reason, now) -> None:
+    global _last_prune_at
     key = (user_id, camera_id, action, legacy_result, new_result)
     with _lock:
-        if len(_last_written) > MAX_THROTTLE_KEYS:  # 清掉過期紀錄，避免記憶體無限成長
+        if len(_last_written) > MAX_THROTTLE_KEYS and now - _last_prune_at >= PRUNE_INTERVAL:
+            _last_prune_at = now  # 最多每 60 秒清一次，清掉過期紀錄避免記憶體無限成長
             for k in [k for k, v in _last_written.items() if now - v >= THROTTLE_SECONDS]:
                 del _last_written[k]
                 _pending.pop(k, None)
-        if now - _last_written.get(key, float("-inf")) < THROTTLE_SECONDS:
+        prev = _last_written.get(key)
+        if prev is not None and now - prev < THROTTLE_SECONDS:
             _pending[key] = _pending.get(key, 0) + 1
             return
         hits = 1 + _pending.pop(key, 0)
-    ts = datetime.fromtimestamp(now, timezone.utc).replace(tzinfo=None)
-    row = s.query(PermissionDiff).filter_by(
-        user_id=user_id, camera_id=camera_id, action=action,
-        legacy_result=legacy_result, new_result=new_result).first()
-    if row is None:
-        s.add(PermissionDiff(user_id=user_id, camera_id=camera_id, action=action, path=(path or "")[:300],
-                             legacy_result=legacy_result, new_result=new_result, reason=reason,
-                             first_seen_at=ts, last_seen_at=ts, hits=hits))
-    else:
-        row.hits += hits
-        row.last_seen_at, row.reason, row.path = ts, reason, (path or "")[:300]
+        _last_written[key] = now  # 先佔位：同一時間只有一個寫入者
     try:
+        ts = datetime.fromtimestamp(now, timezone.utc).replace(tzinfo=None)
+        path_trunc = (path or "")[:300]
+        updated = s.query(PermissionDiff).filter_by(
+            user_id=user_id, camera_id=camera_id, action=action,
+            legacy_result=legacy_result, new_result=new_result).update(
+            {PermissionDiff.hits: PermissionDiff.hits + hits, PermissionDiff.last_seen_at: ts,
+             PermissionDiff.reason: reason, PermissionDiff.path: path_trunc},
+            synchronize_session=False)
+        if not updated:
+            s.add(PermissionDiff(user_id=user_id, camera_id=camera_id, action=action, path=path_trunc,
+                                 legacy_result=legacy_result, new_result=new_result, reason=reason,
+                                 first_seen_at=ts, last_seen_at=ts, hits=hits))
         s.commit()
     except Exception:
-        with _lock:  # 寫入失敗：次數放回去，下次重試
+        with _lock:  # 失敗：還原佔位、次數放回去，下次重試
+            if prev is None:
+                _last_written.pop(key, None)
+            else:
+                _last_written[key] = prev
             _pending[key] = _pending.get(key, 0) + hits
         raise
-    with _lock:
-        _last_written[key] = now
 
 
 @contextmanager

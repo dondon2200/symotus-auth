@@ -164,7 +164,12 @@ def test_old_throttle_keys_pruned(env, monkeypatch):
             k = (900 + i, 1, "view", "allow", "deny")
             sh._last_written[k] = 0.0
             sh._pending[k] = 2
+    fresh = (950, 1, "view", "allow", "deny")
+    with sh._lock:
+        sh._last_written[fresh] = 10_000.0 - 10
     compare(env["stranger"].id, "view", CAM, True, now=10_000.0)
+    assert fresh in sh._last_written
+    del sh._last_written[fresh]
     assert not any(k[0] >= 900 for k in sh._last_written)
     assert not any(k[0] >= 900 for k in sh._pending)
     assert (env["stranger"].id, CAM, "view", "allow", "deny") in sh._last_written
@@ -185,3 +190,76 @@ def test_mode_falls_back_to_legacy_when_factory_raises(env, monkeypatch):
     monkeypatch.setattr(ps, "session_factory", boom)
     ps.invalidate()
     assert ps.get_engine_mode() == "legacy"
+
+
+def test_pool_timeout_not_recorded_as_error(env, monkeypatch, caplog):
+    import sqlalchemy.exc as sa_exc
+    factory = ps.session_factory
+
+    def broken():
+        s = factory()
+
+        def conn(*a, **k):
+            raise sa_exc.TimeoutError("pool 逾時")
+        s.connection = conn
+        return s
+    monkeypatch.setattr(ps, "session_factory", broken)
+    _shadow(env["s"])
+    compare(env["stranger"].id, "view", CAM, True, now=1.0)   # 不丟例外
+    assert _diffs(env["s"]) == []
+
+
+def test_db_error_in_rule_not_recorded_as_error(env, monkeypatch):
+    import sqlalchemy.exc as sa_exc
+    import permissions.shadow as sh
+
+    def boom(*a, **k):
+        raise sa_exc.OperationalError("select", {}, Exception("連線斷了"))
+    monkeypatch.setattr(sh, "can", boom)
+    _shadow(env["s"])
+    compare(env["owner"].id, "view", CAM, True, now=1.0)
+    assert _diffs(env["s"]) == []
+
+
+def test_query_phase_failure_returns_hits(env, monkeypatch):
+    factory = ps.session_factory
+    state = {"fail": True}
+
+    def flaky():
+        s = factory()
+        orig = s.query
+
+        def query(*a, **k):
+            if state["fail"] and a and a[0] is PermissionDiff:
+                state["fail"] = False
+                raise RuntimeError("query 壞了")
+            return orig(*a, **k)
+        s.query = query
+        return s
+    monkeypatch.setattr(ps, "session_factory", flaky)
+    _shadow(env["s"])
+    compare(env["stranger"].id, "view", CAM, True, now=7000.0)
+    assert _diffs(env["s"]) == []
+    compare(env["stranger"].id, "view", CAM, True, now=7000.0)
+    [d] = _diffs(env["s"])
+    assert d.hits == 2
+
+
+def test_existing_row_incremented_in_sql(env):
+    _shadow(env["s"])
+    compare(env["stranger"].id, "view", CAM, True, now=1000.0)
+    compare(env["stranger"].id, "view", CAM, True, now=1100.0)   # 累積 1
+    compare(env["stranger"].id, "view", CAM, True, now=1000.0 + 3600)
+    [d] = _diffs(env["s"])
+    assert d.hits == 3
+
+
+def test_mode_keeps_cached_value_when_read_fails(env, monkeypatch):
+    import time
+    ps._cache["value"], ps._cache["at"] = "shadow", time.time() - 100
+
+    def boom():
+        raise RuntimeError("連不上")
+    monkeypatch.setattr(ps, "session_factory", boom)
+    assert ps.get_engine_mode() == "shadow"
+    assert ps._cache["at"] > time.time() - 5

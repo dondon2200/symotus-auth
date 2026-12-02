@@ -6,6 +6,7 @@
 讀取用獨立 session（session_factory），不碰請求本身的 session：
 請求的交易若因這裡的查詢失敗而進入 aborted 狀態，會連帶弄壞那個請求。
 """
+import threading
 import time
 
 from sqlalchemy.orm import Session
@@ -18,6 +19,7 @@ ENGINE_MODES = ("legacy", "shadow")
 CACHE_TTL = 30
 
 _dedicated = None
+_dedicated_lock = threading.Lock()
 
 
 def _default_factory():
@@ -28,11 +30,13 @@ def _default_factory():
     """
     global _dedicated
     if _dedicated is None:
-        from sqlalchemy import create_engine
-        from sqlalchemy.orm import sessionmaker
-        eng = create_engine(settings.DATABASE_URL, pool_size=2, max_overflow=0,
-                            pool_timeout=0.5, pool_pre_ping=True)
-        _dedicated = sessionmaker(bind=eng, autocommit=False, autoflush=False)
+        with _dedicated_lock:  # 雙重檢查，避免並行時建出兩個引擎
+            if _dedicated is None:
+                from sqlalchemy import create_engine
+                from sqlalchemy.orm import sessionmaker
+                eng = create_engine(settings.DATABASE_URL, pool_size=2, max_overflow=0,
+                                    pool_timeout=0.5, pool_pre_ping=True)
+                _dedicated = sessionmaker(bind=eng, autocommit=False, autoflush=False)
     return _dedicated()
 
 
@@ -49,6 +53,7 @@ def get_engine_mode() -> str:
     now = time.time()
     if _cache["value"] is not None and now - _cache["at"] <= CACHE_TTL:
         return _cache["value"]
+    previous = _cache["value"]
     value = _default()
     try:
         with session_factory() as s:
@@ -56,7 +61,9 @@ def get_engine_mode() -> str:
             if row is not None and row.value in ENGINE_MODES:
                 value = row.value
     except Exception:
-        pass  # 讀不到就用預設值（legacy＝影子比對不跑，最安全）
+        # 讀不到：已有快取就沿用（只延後下次重讀），沒有才用預設值（legacy＝影子比對不跑，最安全）
+        if previous is not None:
+            value = previous
     _cache["value"], _cache["at"] = value, now
     return value
 
