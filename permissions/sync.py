@@ -251,6 +251,8 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
             _keep_higher(want_guests, (a.camera_id, u.id), (level, a.invitation_id if _is_link(a) else None))
             continue
         if u.role == "reseller":
+            if owner_of.get(a.camera_id) == u.org_id:
+                continue  # 這家就是負責代理商（例如人工指定），歸屬已涵蓋，舊列不必轉換
             r.conflicts.append(Conflict("reseller_holds_foreign_camera", a.camera_id, u.id,
                                         f"{u.username} 由 {g.username} 授予 {a.permission_level}"))
             continue

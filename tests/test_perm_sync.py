@@ -141,6 +141,14 @@ def test_override_unknown_user_reported(s, world):
     assert any(c.kind == "override_unknown_user" for c in r.conflicts)
 
 
+def test_owner_reseller_holding_admin_grant_is_not_conflict(s, world):
+    """人工指定為負責代理商後，該 reseller 手上 admin 授予的舊列已由歸屬涵蓋，不該再報衝突。"""
+    add_access(s, 12, world["r2"], world["admin"].id, "full")
+    r = reconcile(s, overrides={12: "yi"})
+    assert s.get(CameraOwnership, 12).reseller_org_id == world["r2"].org_id
+    assert not any(c.kind == "reseller_holds_foreign_camera" and c.camera_id == 12 for c in r.conflicts)
+
+
 def test_invitations_tagged_with_org(s, world):
     s.add(CameraInvitation(token="t1", inviter_id=world["r1"].id, camera_id=10,
                            permission_level="stream_only"))
