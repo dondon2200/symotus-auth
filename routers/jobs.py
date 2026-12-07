@@ -1,5 +1,6 @@
 import json as _json
 import secrets
+from contextlib import nullcontext
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -12,6 +13,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from database import get_db
 from models import User, TimelapsJob, CameraAccess
+from permissions.shadow import shadow_gate
 from auth import (get_current_user, create_gdrive_oauth_ticket, decode_gdrive_oauth_ticket,
                   create_video_ticket, decode_video_ticket,
                   create_video_share_ticket, decode_video_share_ticket)
@@ -1486,8 +1488,12 @@ def create_video_share(
     if not found:
         raise HTTPException(404, "找不到可分享的影片（任務不存在或尚未完成）")
     _, title, job = found
-    if not _can_read_job(current_user, db, job):
-        raise HTTPException(404, "找不到可分享的影片（任務不存在或尚未完成）")
+    # 影子比對：公開分享相機縮時影片 → 新規則的 link（Google Drive 任務沒有相機，不比對）
+    _cam = getattr(job, "camera_id", None)
+    with (shadow_gate(current_user, "link", _cam, path="POST /jobs/share") if _cam is not None
+          else nullcontext()):
+        if not _can_read_job(current_user, db, job):
+            raise HTTPException(404, "找不到可分享的影片（任務不存在或尚未完成）")
     token, exp = create_video_share_ticket(body.kind, body.job_id, days)
     return {
         "url": f"{settings.FRONTEND_URL}/video/{token}",

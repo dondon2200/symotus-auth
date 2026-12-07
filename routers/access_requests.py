@@ -27,6 +27,7 @@ from routers.auth import _rate_limit
 from schemas import utc_iso
 from services.access_request_notifier import notify_decision, notify_new_request
 from services.billing_v2 import assert_camera_unlocked
+from permissions.shadow import org_id_of, shadow_gate
 
 router = APIRouter(prefix="/access-requests", tags=["access-requests"])
 logger = logging.getLogger(__name__)
@@ -252,7 +253,12 @@ async def approve_access_request(
     # async：LINE 推播要排進 running loop（同步 handler 跑在 threadpool，沒有 loop 可排）
     if body.permission_level not in PERMISSION_LEVELS:
         raise HTTPException(400, "未知的權限模式")
-    req = _load_for_decision(db, req_id, current_user)
+    # 影子比對：核准申請 → 新規則的 grant（相機授權給申請者所屬的組織）
+    _req0 = db.query(CameraAccessRequest).filter(CameraAccessRequest.id == req_id).first()
+    with shadow_gate(current_user, "grant", _req0.camera_id if _req0 else None,
+                     target_org_id=org_id_of(db, _req0.requester_id) if _req0 else None,
+                     path="POST /access-requests/{id}/approve"):
+        req = _load_for_decision(db, req_id, current_user)
     requester = db.query(User).filter(User.id == req.requester_id).first()
     if not requester or not requester.is_active:
         raise HTTPException(400, "請求者的帳號已停用或不存在")

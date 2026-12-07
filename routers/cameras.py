@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from typing import Optional
 import asyncio
+from contextlib import nullcontext
 import logging
 import re
 import time as _time
@@ -626,10 +627,12 @@ async def get_live_frame_url(
     import time as _time
     from routers.public_camera import _live_frame_sig
 
-    allowed_ids = get_allowed_camera_ids(current_user, db)
-    if allowed_ids is not None and camera_id not in allowed_ids:
-        raise HTTPException(403, "無此相機的存取權限")
-    assert_camera_unlocked(db, current_user, camera_id)
+    # 影子比對：即時截圖等同看即時畫面，對應 stream（舊規則只看可見，stream_only 也拿得到）
+    with shadow_gate(current_user, "stream", camera_id, path="GET /cameras/{id}/live-frame-url"):
+        allowed_ids = get_allowed_camera_ids(current_user, db)
+        if allowed_ids is not None and camera_id not in allowed_ids:
+            raise HTTPException(403, "無此相機的存取權限")
+        assert_camera_unlocked(db, current_user, camera_id)
 
     exp = int(_time.time()) + 1800
     sig = _live_frame_sig(camera_id, exp)
@@ -645,19 +648,22 @@ async def subscribe_online_notification(
     db: Session = Depends(get_db),
 ):
     """訂閱相機開機 LINE 通知"""
-    allowed_ids = get_allowed_camera_ids(current_user, db)
-    if allowed_ids is not None and camera_id not in allowed_ids:
-        raise HTTPException(403, "無此相機的存取權限")
-    assert_camera_unlocked(db, current_user, camera_id)
+    # 影子比對：新規則沒有「通知」動作，暫以 stream 對照（舊政策 notify.subscribe 預設 photos_stream，
+    # 與 stream 的等級門檻相同）。子專案 3 要決定通知歸哪個動作。
+    with shadow_gate(current_user, "stream", camera_id, path="POST /cameras/{id}/notify-subscribe"):
+        allowed_ids = get_allowed_camera_ids(current_user, db)
+        if allowed_ids is not None and camera_id not in allowed_ids:
+            raise HTTPException(403, "無此相機的存取權限")
+        assert_camera_unlocked(db, current_user, camera_id)
 
-    # notify.subscribe 政策：被分享者（非自我配對）等級不足或功能停用 → 拒訂（退訂不受限）
-    _acc = db.query(CameraAccess).filter(
-        CameraAccess.camera_id == camera_id, CameraAccess.user_id == current_user.id,
-    ).first()
-    if (_acc and _acc.granted_by != current_user.id
-            and current_user.role != "symotus_admin"
-            and not level_allows(db, "notify.subscribe", _acc.permission_level)):
-        raise HTTPException(403, "此操作需要更高的授權等級（notify.subscribe）")
+        # notify.subscribe 政策：被分享者（非自我配對）等級不足或功能停用 → 拒訂（退訂不受限）
+        _acc = db.query(CameraAccess).filter(
+            CameraAccess.camera_id == camera_id, CameraAccess.user_id == current_user.id,
+        ).first()
+        if (_acc and _acc.granted_by != current_user.id
+                and current_user.role != "symotus_admin"
+                and not level_allows(db, "notify.subscribe", _acc.permission_level)):
+            raise HTTPException(403, "此操作需要更高的授權等級（notify.subscribe）")
 
     line_accounts = current_user.line_accounts
     if not line_accounts:
@@ -772,10 +778,20 @@ async def unbind_camera(
     - reseller: 用自己的 camera token 呼叫 Camera Backend unbind
     - end_user: 只撤銷 camera_access 記錄，不動 Camera Backend
     """
-    allowed_ids = get_allowed_camera_ids(current_user, db)
-    if allowed_ids is not None and camera_id not in allowed_ids:
-        raise HTTPException(403, "無此相機的存取權限")
-    assert_camera_unlocked(db, current_user, camera_id)
+    # 影子比對只看「真的解除 Camera Backend 綁定」（device）。end_user 與被分享的 reseller 只是
+    # 移除自己的授權（離開相機），新規則沒有對應動作，不比對。
+    _own = db.query(CameraAccess).filter(
+        CameraAccess.camera_id == camera_id, CameraAccess.user_id == current_user.id,
+    ).first()
+    _leaving = current_user.role == "end_user" or bool(
+        _own and _own.granted_by and _own.granted_by != current_user.id)
+    _gate = (nullcontext() if _leaving
+             else shadow_gate(current_user, "device", camera_id, path="POST /cameras/{id}/unbind"))
+    with _gate:
+        allowed_ids = get_allowed_camera_ids(current_user, db)
+        if allowed_ids is not None and camera_id not in allowed_ids:
+            raise HTTPException(403, "無此相機的存取權限")
+        assert_camera_unlocked(db, current_user, camera_id)
 
     if current_user.role == "end_user":
         # F-12：僅「完整(full)權限」帳號可解除綁定

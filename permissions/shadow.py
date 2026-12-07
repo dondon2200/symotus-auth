@@ -18,7 +18,7 @@ from sqlalchemy.exc import InterfaceError, OperationalError, TimeoutError as SAT
 
 import permissions.settings as perm_settings
 from models import PermissionDiff, User
-from permissions.engine import can, can_org
+from permissions.engine import ORG_LEVEL_ACTIONS, can, can_org
 
 logger = logging.getLogger(__name__)
 
@@ -41,8 +41,9 @@ def reset_throttle() -> None:
 
 def _evaluate(session, user_id: int, action: str, camera_id: Optional[int], target_org_id: Optional[int]):
     user = session.get(User, user_id)
-    if camera_id is None:
-        return can_org(session, user, action, target_org_id=target_org_id)
+    if camera_id is None or action in ORG_LEVEL_ACTIONS:
+        # 組織動作（grant 同時要相機與目標組織）一律走 can_org
+        return can_org(session, user, action, target_org_id=target_org_id, camera_id=camera_id)
     return can(session, user, action, camera_id)
 
 
@@ -129,3 +130,16 @@ def shadow_gate(user: User, action: str, camera_id: Optional[int] = None, *,
         raise
     else:
         compare(uid, action, camera_id, True, path=path, target_org_id=target_org_id)
+
+
+def org_id_of(db, user_id) -> Optional[int]:
+    """授權類閘門的目標組織：被授權帳號所屬的組織；帳號不存在或 id 格式不對回 None（新規則會判拒絕）。
+    只服務影子比對：非 shadow 模式不查，任何錯誤都回 None，絕不影響請求。"""
+    if perm_settings.get_engine_mode() != "shadow":
+        return None
+    try:
+        u = db.query(User).filter(User.id == int(user_id)).first()
+        return u.org_id if u else None
+    except Exception:
+        logger.warning("permission shadow 查目標組織失敗，以 None 比對", exc_info=True)
+        return None

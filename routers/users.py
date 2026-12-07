@@ -9,6 +9,7 @@ from audit import log_action
 from role_policies import require_feature, role_allows
 from services.billing_v2 import assert_camera_unlocked
 from share_guard import assert_can_share, level_within, shareable_level
+from permissions.shadow import org_id_of, shadow_gate
 
 router = APIRouter(prefix="/reseller", tags=["reseller"])
 
@@ -172,48 +173,52 @@ async def grant_access_to_managed_user(
 ):
     """把「我能以 camera token 存取的相機」授權給我管理的使用者。
     相機歸屬以 Camera Backend 實際回應驗證（非 admin 需 200），受眾限旗下或已授權過的人。"""
-    # 角色政策：直接授權（account.grant_access）或分享自己相機（camera.share.own）任一允許即過閘
-    if not (role_allows(db, "account.grant_access", current_user) or role_allows(db, "camera.share.own", current_user)):
-        raise HTTPException(403, "此角色沒有「直接授權相機給旗下帳號」的權限")
-    camera_id = body.get("camera_id")
-    user_id = body.get("user_id")
-    permission_level = body.get("permission_level", "photos_stream")
-    if not camera_id or not user_id:
-        raise HTTPException(400, "camera_id 與 user_id 必填")
-    if permission_level not in ("full", "photos_stream", "stream_only"):
-        raise HTTPException(400, "permission_level 僅能是 full/photos_stream/stream_only")
+    # 影子比對：直接授權給某個帳號 → 新規則的 grant（相機授權給該帳號所屬的組織）
+    _cam = body.get("camera_id")
+    with shadow_gate(current_user, "grant", _cam if isinstance(_cam, int) else None,
+                     target_org_id=org_id_of(db, body.get("user_id")), path="POST /reseller/camera-access"):
+        # 角色政策：直接授權（account.grant_access）或分享自己相機（camera.share.own）任一允許即過閘
+        if not (role_allows(db, "account.grant_access", current_user) or role_allows(db, "camera.share.own", current_user)):
+            raise HTTPException(403, "此角色沒有「直接授權相機給旗下帳號」的權限")
+        camera_id = body.get("camera_id")
+        user_id = body.get("user_id")
+        permission_level = body.get("permission_level", "photos_stream")
+        if not camera_id or not user_id:
+            raise HTTPException(400, "camera_id 與 user_id 必填")
+        if permission_level not in ("full", "photos_stream", "stream_only"):
+            raise HTTPException(400, "permission_level 僅能是 full/photos_stream/stream_only")
 
-    # 受眾：旗下 end_user 或曾被我授權的人
-    target = db.query(User).filter(User.id == user_id).first()
-    if not target:
-        raise HTTPException(404, "使用者不存在")
-    already_granted = db.query(CameraAccess).filter(
-        CameraAccess.granted_by == current_user.id,
-        CameraAccess.user_id == user_id,
-    ).first() is not None
-    if (current_user.role != "symotus_admin"
-            and target.reseller_id != current_user.id and not already_granted):
-        raise HTTPException(403, "僅能授權給旗下或已授權過的使用者（其他人請用邀請連結）")
+        # 受眾：旗下 end_user 或曾被我授權的人
+        target = db.query(User).filter(User.id == user_id).first()
+        if not target:
+            raise HTTPException(404, "使用者不存在")
+        already_granted = db.query(CameraAccess).filter(
+            CameraAccess.granted_by == current_user.id,
+            CameraAccess.user_id == user_id,
+        ).first() is not None
+        if (current_user.role != "symotus_admin"
+                and target.reseller_id != current_user.id and not already_granted):
+            raise HTTPException(403, "僅能授權給旗下或已授權過的使用者（其他人請用邀請連結）")
 
-    # 相機歸屬：用自己的 camera token 實測（admin 免驗）
-    if current_user.role != "symotus_admin":
-        from routers.cameras import get_camera_backend_token, CAMERA_BACKEND_URL
-        import httpx
-        tok = await get_camera_backend_token(current_user)
-        ok = False
-        if tok:
-            async with httpx.AsyncClient(timeout=8) as client:
-                r = await client.get(f"{CAMERA_BACKEND_URL}/api/cameras/{camera_id}",
-                                     headers={"Authorization": f"Bearer {tok}"})
-            ok = r.status_code == 200
-        if not ok:
-            # 或者：持有此相機的分享資格（share_guard：自我授權列依角色政策、他人授予的列依
-            # camera.share 政策），且授權等級不高於自己（子專案 1；修補前任何 full 都放行、不限等級）
-            ceiling = shareable_level(db, current_user, camera_id)
-            if ceiling is None:
-                raise HTTPException(403, "無此相機的授權資格")
-            if not level_within(permission_level, ceiling):
-                raise HTTPException(403, "不能授權高於自己授權的等級")
+        # 相機歸屬：用自己的 camera token 實測（admin 免驗）
+        if current_user.role != "symotus_admin":
+            from routers.cameras import get_camera_backend_token, CAMERA_BACKEND_URL
+            import httpx
+            tok = await get_camera_backend_token(current_user)
+            ok = False
+            if tok:
+                async with httpx.AsyncClient(timeout=8) as client:
+                    r = await client.get(f"{CAMERA_BACKEND_URL}/api/cameras/{camera_id}",
+                                         headers={"Authorization": f"Bearer {tok}"})
+                ok = r.status_code == 200
+            if not ok:
+                # 或者：持有此相機的分享資格（share_guard：自我授權列依角色政策、他人授予的列依
+                # camera.share 政策），且授權等級不高於自己（子專案 1；修補前任何 full 都放行、不限等級）
+                ceiling = shareable_level(db, current_user, camera_id)
+                if ceiling is None:
+                    raise HTTPException(403, "無此相機的授權資格")
+                if not level_within(permission_level, ceiling):
+                    raise HTTPException(403, "不能授權高於自己授權的等級")
 
     existing = db.query(CameraAccess).filter(
         CameraAccess.camera_id == camera_id,
@@ -251,13 +256,15 @@ def grant_camera_access(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role("reseller", "symotus_admin"))
 ):
-    assert_camera_unlocked(db, current_user, camera_id)  # 計費 v2：鎖定相機不可再分配
-    # 子專案 1：只能分配自己能分享的相機（修補前不檢查歸屬）；新列等級為欄位預設 photos_stream
-    assert_can_share(db, current_user, camera_id, "photos_stream")
-    user_id = body.get("user_id")
-    user = db.query(User).filter(User.id == user_id, User.reseller_id == current_user.id).first()
-    if not user:
-        raise HTTPException(404, "使用者不存在或不屬於你")
+    with shadow_gate(current_user, "grant", camera_id, target_org_id=org_id_of(db, body.get("user_id")),
+                     path="POST /reseller/cameras/{id}/access"):
+        assert_camera_unlocked(db, current_user, camera_id)  # 計費 v2：鎖定相機不可再分配
+        # 子專案 1：只能分配自己能分享的相機（修補前不檢查歸屬）；新列等級為欄位預設 photos_stream
+        assert_can_share(db, current_user, camera_id, "photos_stream")
+        user_id = body.get("user_id")
+        user = db.query(User).filter(User.id == user_id, User.reseller_id == current_user.id).first()
+        if not user:
+            raise HTTPException(404, "使用者不存在或不屬於你")
     existing = db.query(CameraAccess).filter(
         CameraAccess.camera_id == camera_id,
         CameraAccess.user_id == user_id

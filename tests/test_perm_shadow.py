@@ -278,3 +278,18 @@ def test_mode_keeps_cached_value_when_read_fails(env, monkeypatch):
     monkeypatch.setattr(ps, "session_factory", boom)
     assert ps.get_engine_mode() == "shadow"
     assert ps._cache["at"] > time.time() - 5
+
+
+def test_grant_with_camera_uses_can_org(env):
+    """授權類閘門同時有相機與目標組織：要走 can_org 的 grant，不能被當成相機動作。"""
+    from permissions.writes import add_reseller_customer
+    s = env["s"]
+    _shadow(s)
+    eu = create_org(s, "營造廠", "end_user")
+    owner_org_id = env["owner"].org_id
+    add_reseller_customer(s, owner_org_id, eu.id); s.commit()
+    with pytest.raises(HTTPException):
+        with shadow_gate(env["owner"], "grant", CAM, target_org_id=eu.id, path="POST /camera-access"):
+            raise HTTPException(403, "舊規則拒絕")
+    [d] = _diffs(s)
+    assert (d.camera_id, d.action, d.legacy_result, d.new_result) == (CAM, "grant", "deny", "allow")

@@ -1,4 +1,4 @@
-"""6 個閘門都掛上影子比對，且舊規則的結果不變（規格 §6、§9）。
+"""13 個閘門都掛上影子比對，且舊規則的結果不變（規格 §6、§9）。
 
 每題都造「舊規則拒絕、新規則放行」的情境（新表故意和舊表不一致），
 確認：例外照舊丟出、差異有記錄。舊規則放行的路徑會打 Camera Backend，不在這裡測。
@@ -171,3 +171,126 @@ def test_legacy_mode_wiring_records_nothing(env):
         asyncio.run(cameras_mod.get_camera(CAM, current_user=guest, db=s))
     s.expire_all()
     assert s.query(PermissionDiff).count() == 0
+
+
+
+# ── 2026-12-07 擴大覆蓋：7 個閘門 ─────────────────────────────────────────────
+
+def _extra_tables(s):
+    from models import CameraAccessRequest, TimelapsJob
+    for t in (CameraAccessRequest.__table__, TimelapsJob.__table__):
+        t.create(s.get_bind(), checkfirst=True)
+
+
+def _owner_reseller(env, id=1):
+    owner = add_user(env["s"], id, "reseller")
+    set_member(env["s"], owner, env["org"], "reseller.manager")
+    return owner
+
+
+def _customer(env, id=2):
+    eu = add_user(env["s"], id, "end_user")
+    set_member(env["s"], eu, env["eu_org"], "end_user.manager")
+    return eu
+
+
+def test_live_frame_url(env):
+    s = env["s"]
+    guest = add_user(s, 1)
+    grant_guest(s, CAM, guest.id, "photos_stream"); s.commit()     # 新：訪客可串流；舊：沒有 camera_access
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(cameras_mod.get_live_frame_url(CAM, current_user=guest, db=s))
+    assert e.value.status_code == 403
+    d = _only_diff(s)
+    assert (d.action, d.legacy_result, d.new_result) == ("stream", "deny", "allow")
+
+
+def test_notify_subscribe(env):
+    s = env["s"]
+    guest = add_user(s, 1)
+    grant_guest(s, CAM, guest.id, "photos_stream"); s.commit()
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(cameras_mod.subscribe_online_notification(CAM, current_user=guest, db=s))
+    assert e.value.status_code == 403
+    d = _only_diff(s)
+    assert (d.action, d.legacy_result, d.new_result) == ("stream", "deny", "allow")
+
+
+def test_unbind_by_owner_reseller(env):
+    s = env["s"]
+    owner = _owner_reseller(env); s.commit()                        # 新：負責代理商可 device；舊：沒有 camera_access
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(cameras_mod.unbind_camera(CAM, current_user=owner, db=s))
+    assert e.value.status_code == 403
+    d = _only_diff(s)
+    assert (d.action, d.legacy_result, d.new_result) == ("device", "deny", "allow")
+
+
+def test_unbind_leaving_own_access_not_compared(env):
+    """end_user 解除綁定只是移除自己的授權，新規則沒有對應動作，不比對。"""
+    s = env["s"]
+    owner = _owner_reseller(env)
+    eu = _customer(env)
+    add_access(s, CAM, eu, owner.id, "full"); s.commit()           # 舊：full 可解除；新：客戶沒有 device
+    result = asyncio.run(cameras_mod.unbind_camera(CAM, current_user=eu, db=s))
+    assert result["success"] is True
+    s.expire_all()
+    assert s.query(PermissionDiff).count() == 0
+
+
+def test_grant_to_managed_user(env):
+    from routers.users import grant_access_to_managed_user
+    s = env["s"]
+    owner = _owner_reseller(env)
+    _customer(env)
+    for key in ("account.grant_access", "camera.share.own"):
+        s.add(RolePolicy(feature_key=key, role="reseller", allowed=False))
+    s.commit(); invalidate_role_cache()
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(grant_access_to_managed_user({"camera_id": CAM, "user_id": 2}, db=s, current_user=owner))
+    assert e.value.status_code == 403
+    d = _only_diff(s)
+    assert (d.camera_id, d.action, d.legacy_result, d.new_result) == (CAM, "grant", "deny", "allow")
+
+
+def test_grant_camera_access(env):
+    from routers.users import grant_camera_access
+    s = env["s"]
+    owner = _owner_reseller(env)                                    # 舊：沒有 camera_access，不能分享
+    _customer(env); s.commit()
+    with pytest.raises(HTTPException) as e:
+        grant_camera_access(CAM, {"user_id": 2}, db=s, current_user=owner)
+    assert e.value.status_code in (403, 404)
+    d = _only_diff(s)
+    assert (d.camera_id, d.action, d.legacy_result, d.new_result) == (CAM, "grant", "deny", "allow")
+
+
+def test_approve_access_request(env):
+    from models import CameraAccessRequest
+    from routers.access_requests import ApproveBody, approve_access_request
+    s = env["s"]
+    _extra_tables(s)
+    owner = _owner_reseller(env)                                    # 舊：沒有 full 授權，不能核准
+    eu = _customer(env)
+    req = CameraAccessRequest(camera_id=CAM, requester_id=eu.id, status="pending")
+    s.add(req); s.commit()
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(approve_access_request(req.id, ApproveBody(), db=s, current_user=owner))
+    assert e.value.status_code == 404
+    d = _only_diff(s)
+    assert (d.camera_id, d.action, d.legacy_result, d.new_result) == (CAM, "grant", "deny", "allow")
+
+
+def test_video_share(env):
+    from models import TimelapsJob
+    from routers.jobs import VideoShareRequest, create_video_share
+    s = env["s"]
+    _extra_tables(s)
+    owner = _owner_reseller(env)                                    # 舊：不是建立者、沒有 camera_access
+    other = add_user(s, 3, "reseller")
+    s.add(TimelapsJob(user_id=other.id, job_id="j1", camera_id=CAM, status="completed")); s.commit()
+    with pytest.raises(HTTPException) as e:
+        create_video_share(VideoShareRequest(kind="camera", job_id="j1"), db=s, current_user=owner)
+    assert e.value.status_code == 404
+    d = _only_diff(s)
+    assert (d.action, d.legacy_result, d.new_result) == ("link", "deny", "allow")
