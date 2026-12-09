@@ -41,9 +41,8 @@ def test_admin_only_keys(s, key):
 def test_action_keys_follow_job_role(s):
     mgr = _member(s, "reseller", "reseller.manager", uid=1, role="reseller")
     inst = _member(s, "reseller", "reseller.installer", uid=2, role="reseller")
-    for k in ("camera.delete.own", "camera.share.own", "account.grant_access",
-              "account.invite", "account.create", "support.grant"):
-        assert isinstance(role_key_allows(s, k, mgr), bool)
+    assert role_key_allows(s, "account.invite", mgr)
+    assert role_key_allows(s, "account.grant_access", mgr)
     assert role_key_allows(s, "camera.delete.own", inst)       # installer 有 device
     assert not role_key_allows(s, "camera.share.own", inst)    # installer 沒有 link
     assert not role_key_allows(s, "account.create", inst)      # 沒有 members
@@ -95,3 +94,16 @@ def test_jobs_can_view_all_follows_new_mode(s):
     ps.set_engine_mode(s, "new")
     assert _can_view_all(a, s)
     assert not _can_view_all(r, s)
+
+
+def test_require_feature_admin_not_allowed_still_403_in_new_mode(s):
+    from fastapi import HTTPException
+    a = _member(s, "admin", "admin.sysadmin", uid=5, role="symotus_admin")
+    ps.set_engine_mode(s, "new")
+    import inspect
+    from role_policies import require_feature
+    checker = require_feature("account.create", admin_allowed=False)
+    # 直接呼叫依賴函式：admin 一律 403，不論模式
+    with pytest.raises(HTTPException) as e:
+        checker(current_user=a, db=s)
+    assert e.value.status_code == 403
