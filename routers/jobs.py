@@ -30,6 +30,10 @@ router = APIRouter(prefix="/jobs", tags=["timelapse_jobs"])
 def _can_view_all(current_user: User, db: Session) -> bool:
     """能讀全部任務的人：symotus_admin、帳號旗標 jobs_view_all、或角色政策 jobs.view_all（2026-11-04）。
     旗標設計見 symotus-frontend docs/superpowers/specs/2026-10-26-jobs-view-all-flag-design.md。"""
+    if perm_settings.get_engine_mode() == "new":
+        # new 模式：admin 組織成員或帳號旗標（由 role_keys 對應表判斷），不再單看 role 字串
+        return (bool(getattr(current_user, "jobs_view_all", False))
+                or role_allows(db, "jobs.view_all", current_user))
     return (current_user.role == "symotus_admin"
             or bool(getattr(current_user, "jobs_view_all", False))
             or role_allows(db, "jobs.view_all", current_user))
@@ -45,8 +49,7 @@ def _shared_camera_ids(current_user: User, db: Session) -> list[int]:
     if perm_settings.get_engine_mode() == "new":
         # new 模式：可見相機裡、新規則允許下載的（鎖機、職務一併計入）
         ids = allowed_camera_ids(db, current_user)
-        # 注意：admin 組織成員（非 symotus_admin 角色）要「全看」依賴 Task 6 的 role_keys 才完整；
-        # 在那之前平台身分在這裡回空清單，全域可見性仍由 _can_view_all 決定。
+        # admin 組織成員的「全看」由 _can_view_all（role_keys 的 jobs.view_all）決定。
         if ids is None:   # 平台不限範圍：列出有任務的相機即可，這裡沿用「全部可看」由 _can_view_all 處理
             return []
         return [c for c in ids if perm_can(db, current_user, "download", c).allowed]

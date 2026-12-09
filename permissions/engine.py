@@ -30,7 +30,7 @@ def _org_of(db: Session, user: User) -> Optional[Organization]:
     return db.get(Organization, user.org_id) if user.org_id else None
 
 
-def _member_actions(db: Session, user: User, org: Organization) -> Optional[frozenset]:
+def member_actions(db: Session, user: User, org: Organization) -> Optional[frozenset]:
     """組織成員的職務動作；職務與組織層級不符 → None（fail-closed）。"""
     if not user.job_role or JOB_ROLE_TIER.get(user.job_role) != org.tier:
         return None
@@ -54,7 +54,7 @@ def _active_guest(db: Session, camera_id: int, user_id: int) -> Optional[GuestGr
         GuestGrant.revoked_at.is_(None)).first()
 
 
-def _check_user_and_org(db: Session, user: Optional[User]):
+def check_user_and_org(db: Session, user: Optional[User]):
     """回傳 (org, 拒絕原因)。原因為 None 表示帳號與組織狀態正常。"""
     if user is None or not user.is_active:  # NULL 也視為停用（fail-closed）
         return None, "user_inactive"
@@ -69,7 +69,7 @@ def _check_user_and_org(db: Session, user: Optional[User]):
 def can(db: Session, user: Optional[User], action: str, camera_id: int) -> Decision:
     if action not in CAMERA_ACTIONS:
         return _deny(f"unknown_action:{action}")
-    org, problem = _check_user_and_org(db, user)
+    org, problem = check_user_and_org(db, user)
     if problem:
         return _deny(problem)
     is_platform = org is not None and org.tier == "admin"
@@ -81,7 +81,7 @@ def can(db: Session, user: Optional[User], action: str, camera_id: int) -> Decis
         relation = "platform" if is_platform else "owner_reseller"
         if action == "engineering" and not is_platform:
             return _deny("engineering_platform_only", relation)
-        acts = _member_actions(db, user, org)
+        acts = member_actions(db, user, org)
         if acts is None:
             return _deny("job_role_mismatch", relation)
         return Decision(action in acts, "ok" if action in acts else "job_role_denies", relation)
@@ -92,7 +92,7 @@ def can(db: Session, user: Optional[User], action: str, camera_id: int) -> Decis
     if org is not None and org.tier == "end_user":
         g = _active_org_grant(db, camera_id, org.id)
         if g is not None:
-            acts = _member_actions(db, user, org)
+            acts = member_actions(db, user, org)
             if acts is None:
                 customer_mismatch = True  # 只跳過客戶路徑，不擋訪客路徑（兩條路徑取聯集）
             else:
@@ -114,7 +114,7 @@ def can(db: Session, user: Optional[User], action: str, camera_id: int) -> Decis
 
 def visible_camera_ids(db: Session, user: User) -> Optional[set]:
     """新規則下有關係的相機（None = 全部，即 admin 組織）。只看關係，不看鎖機與職務。"""
-    org, problem = _check_user_and_org(db, user)
+    org, problem = check_user_and_org(db, user)
     if problem:
         return set()
     if org is not None and org.tier == "admin":
@@ -139,12 +139,12 @@ def can_org(db: Session, user: Optional[User], action: str, *,
     """組織層級動作（規格 §4.3）。pair＝配對新相機，需要職務的 device 權限。"""
     if action not in ORG_LEVEL_ACTIONS:
         return _deny(f"unknown_action:{action}")
-    org, problem = _check_user_and_org(db, user)
+    org, problem = check_user_and_org(db, user)
     if problem:
         return _deny(problem)
     if org is None:
         return _deny("no_org")
-    acts = _member_actions(db, user, org)
+    acts = member_actions(db, user, org)
     if acts is None:
         return _deny("job_role_mismatch")
 
@@ -192,7 +192,12 @@ def can_assign_role(db: Session, user: Optional[User], job_role: str, target_org
     target = db.get(Organization, target_org_id)
     if target is None or JOB_ROLE_TIER.get(job_role) != target.tier:
         return _deny("role_tier_mismatch")
-    mine = _member_actions(db, user, _org_of(db, user)) or frozenset()
+    mine = member_actions(db, user, _org_of(db, user)) or frozenset()
     if not role_actions(db, job_role) <= mine:
         return _deny("exceeds_own_actions")
     return Decision(True, "ok")
+
+
+# 舊的私有名稱別名，避免外部殘留引用中斷
+_check_user_and_org = check_user_and_org
+_member_actions = member_actions

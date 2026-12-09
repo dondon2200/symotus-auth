@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from auth import get_current_user
 from database import get_db
 from models import RolePolicy, User
+from permissions import settings as perm_settings
 
 ADMIN_ROLE = "symotus_admin"
 ROLES = ("reseller", "end_user")
@@ -63,7 +64,11 @@ def invalidate_role_cache():
 
 
 def role_allows(db: Session, feature_key: str, user: User) -> bool:
-    """user 的角色能否做 feature_key。admin 一律 True；缺列回目錄預設；目錄沒有的鍵 False（fail-safe）。"""
+    """user 的角色能否做 feature_key。admin 一律 True；缺列回目錄預設；目錄沒有的鍵 False（fail-safe）。
+    new 模式（子專案 3，S7）改查 permissions/role_keys 的對應表，不再讀 role_policies。"""
+    if perm_settings.get_engine_mode() == "new":
+        from permissions.role_keys import role_key_allows
+        return role_key_allows(db, feature_key, user)
     if user.role == ADMIN_ROLE:
         return True
     if feature_key not in CATALOGUE or user.role not in ROLES:
