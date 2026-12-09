@@ -47,12 +47,12 @@ def allowed_camera_ids(db: Session, user: User) -> Optional[list]:
     return [a.camera_id for a in db.query(CameraAccess).filter(CameraAccess.user_id == user.id).all()]
 
 
-def serial_from_path(path: str) -> Optional[str]:
-    """NAS 路徑 /homes/firmness/{serial}/... 取出序號；路徑不安全時回 None（呼叫端回 404）。
-
-    原始路徑會整串轉給 Camera Backend，所以必須擋掉「閘門判斷的序號」與「後端實際讀的目錄」
-    不一致的寫法：錨定在開頭、任一段是 . 或 ..、含反斜線，連同反覆 URL 解碼後的結果都要通過。"""
+def nas_path_is_safe(path: str) -> bool:
+    """NAS 路徑沒有跳目錄的寫法：任一段是 . 或 ..、含反斜線，連同反覆 URL 解碼後的結果都要通過。
+    原始路徑會整串轉給 Camera Backend，「閘門判斷的目錄」必須就是「後端實際讀的目錄」。"""
     raw = path or ""
+    if not raw.startswith("/"):
+        return False
     forms, cur = [raw], raw
     for _ in range(5):                       # 多重編碼（%252e）逐層解開
         nxt = unquote(cur)
@@ -61,10 +61,16 @@ def serial_from_path(path: str) -> Optional[str]:
         forms.append(nxt)
         cur = nxt
     else:
-        return None                          # 解了五層還在變，視為惡意
-    for f in forms:
-        if "\\" in f or any(seg in (".", "..") for seg in f.split("/")):
-            return None
+        return False                         # 解了五層還在變，視為惡意
+    return not any("\\" in f or any(seg in (".", "..") for seg in f.split("/")) for f in forms)
+
+
+def serial_from_path(path: str) -> Optional[str]:
+    """NAS 路徑 /homes/firmness/{serial}/... 取出序號；路徑不安全或不是序號版型時回 None（呼叫端回 404）。
+    錨定在開頭，並要求 nas_path_is_safe。"""
+    raw = path or ""
+    if not nas_path_is_safe(raw):
+        return None
     m = _PATH_RE.match(raw)
     if not m or "%" in m.group(1):
         return None

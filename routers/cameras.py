@@ -24,6 +24,7 @@ import permissions.settings as perm_settings
 from permissions.gate import perm_gate
 from permissions.scope import (
     allowed_camera_ids, backend_token, platform_camera_token, resolve_serial, serial_from_path,
+    nas_path_is_safe,
 )
 from permissions.actions import action_for_proxy, feature_to_action
 from services.billing_v2 import (
@@ -1252,14 +1253,32 @@ async def list_nas_images_backend(cam_token: str, camera_id, params: dict):
         })
 
 
+def _nas_image_request(request: Request) -> tuple:
+    """取出並驗證 /nas/image 的 path，回 (path, serial, is_thumb, 轉發參數)。
+
+    path 不安全（../、反斜線、多重編碼）一律 404；serial 在非 /homes/firmness/{serial}/ 版型時為 None，
+    由呼叫端決定能否放行（只有 admin 可讀非序號版型，例如沒有序號的相機）。
+    轉發參數只帶驗證過的 path 與 thumbnail：Camera Backend 只讀 path，
+    原樣轉發 query string 會讓「閘門看的 path」與「後端讀的 path」不一致（例如重複的 path 參數）。"""
+    qp = request.query_params
+    path = qp.get("path") or qp.get("file_path") or ""
+    if not nas_path_is_safe(path):
+        raise HTTPException(404, "相機不存在")
+    serial = serial_from_path(path)
+    thumb = qp.get("thumbnail")
+    is_thumb = str(thumb or "").lower() in ("1", "true", "yes")
+    params = {"path": path}
+    if thumb is not None:
+        params["thumbnail"] = thumb
+    return path, serial, is_thumb, params
+
+
 async def _nas_image_new(request: Request, current_user: User, db: Session):
     """new 模式：路徑取序號 → 相機 → 新規則閘門（縮圖 view、原圖 download，含鎖機）→ 轉發。"""
-    path = request.query_params.get("path") or request.query_params.get("file_path") or ""
-    serial = serial_from_path(path)
-    cam_id = await resolve_serial(db, serial) if serial else None
+    _path, serial, is_thumb, params = _nas_image_request(request)
+    cam_id = await resolve_serial(db, serial) if serial else None   # 非序號版型對不到相機 → 404
     if cam_id is None:
         raise HTTPException(404, "相機不存在")
-    is_thumb = str(request.query_params.get("thumbnail", "")).lower() in ("1", "true", "yes")
     with perm_gate(db, current_user, "view" if is_thumb else "download", cam_id, path="GET /cameras/nas/image") as g:
         if g.legacy:   # 呼叫端讀到 new 後模式又退回 shadow：此函式沒有舊檢查，不可用平台 token
             raise HTTPException(404, "相機不存在")
@@ -1269,7 +1288,7 @@ async def _nas_image_new(request: Request, current_user: User, db: Session):
         resp = await client.get(
             f"{CAMERA_BACKEND_URL}/api/camera/nas/image",
             headers={"Authorization": f"Bearer {cam_token}"},
-            params=dict(request.query_params),
+            params=params,
         )
         return StreamingResponse(
             content=iter([resp.content]),
@@ -1287,24 +1306,33 @@ async def nas_image(
     """NAS 單張照片 proxy"""
     if perm_settings.get_engine_mode() == "new":
         return await _nas_image_new(request, current_user, db)
+    path, serial, is_thumb, params = _nas_image_request(request)
+    is_admin = current_user.role == "symotus_admin"
     # 計費 v2：只帶路徑，以 serial 反查是否屬於鎖定相機（serial 在暫停／結束時寫入訂閱）
-    if current_user.role != "symotus_admin" and locked_serial_in_path(
-            db, request.query_params.get("path") or request.query_params.get("file_path") or ""):
+    if not is_admin and locked_serial_in_path(db, path):
         raise HTTPException(403, detail={"code": "CAMERA_LOCKED", "message": "此相機服務已停用"})
-    cam_token = await get_camera_backend_token(current_user)
-    # 分享用戶沒有自己的 token → 嘗試用 granter token
-    if not cam_token:
-        # 路徑格式：/homes/firmness/{serial}/... 無法直接得知 camera_id
+    viewable: list = []
+    if not is_admin:
+        # 2026-12-09 hotfix：授權必須是「這張照片所屬相機」的。舊寫法只看是否持有任一筆授權，
+        # 再用 granter／admin token 轉發原始 path，等於持有任一台相機授權就能讀任意 NAS 路徑。
         # D3：縮圖（相簿瀏覽/預覽）走 photos.view；原圖走 photos.download。
         # 「不可下載」的伺服器層強制點在此——stream_only 被分享者抓原圖 403。
-        is_thumb = str(request.query_params.get("thumbnail", "")).lower() in ("1", "true", "yes")
+        cam_id = await resolve_serial(db, serial) if serial else None
+        if cam_id is None:
+            raise HTTPException(404, "相機不存在")
         feature = "photos.view" if is_thumb else "photos.download"
-        accesses = db.query(CameraAccess).filter(CameraAccess.user_id == current_user.id).all()
+        accesses = db.query(CameraAccess).filter(CameraAccess.user_id == current_user.id,
+                                                 CameraAccess.camera_id == cam_id).all()
+        if not accesses:
+            raise HTTPException(404, "相機不存在")
         viewable = [a for a in accesses
                     if a.granted_by == current_user.id
                     or level_allows(db, feature, a.permission_level)]
-        if accesses and not viewable and current_user.role != "symotus_admin":
+        if not viewable:
             raise HTTPException(403, f"此操作需要更高的授權等級（{feature}）")
+    cam_token = await get_camera_backend_token(current_user)
+    # 分享用戶沒有自己的 token → 用這台相機的 granter token
+    if not cam_token:
         for a in viewable:
             if a.granted_by and a.granted_by != current_user.id:
                 owner = db.query(User).filter(User.id == a.granted_by).first()
@@ -1312,8 +1340,8 @@ async def nas_image(
                     cam_token = await get_camera_backend_token(owner)
                     if cam_token:
                         break
-        # 仍無 token 且（本人持有可視 grant，或本身是 admin）：admin fallback
-        if not cam_token and (viewable or current_user.role == "symotus_admin"):
+        # 仍無 token：admin fallback（非 admin 走到這裡已確認持有這台相機的可視授權）
+        if not cam_token:
             cam_token = await _get_admin_camera_token()
     if not cam_token:
         raise HTTPException(502, "無法取得 Camera Backend token")
@@ -1322,7 +1350,7 @@ async def nas_image(
         resp = await client.get(
             f"{CAMERA_BACKEND_URL}/api/camera/nas/image",
             headers={"Authorization": f"Bearer {cam_token}"},
-            params=dict(request.query_params),
+            params=params,
         )
         return StreamingResponse(
             content=iter([resp.content]),

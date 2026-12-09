@@ -14,6 +14,7 @@ from models import User, CameraInvitation
 from routers.cameras import get_camera_backend_token, _get_admin_camera_token, CAMERA_BACKEND_URL
 from share_guard import shareable_level
 from services.billing_v2 import locked_camera_ids
+from permissions.scope import nas_path_is_safe
 
 import hmac as _hmac, hashlib as _hashlib, time as _time
 from config import settings
@@ -262,7 +263,8 @@ async def get_public_nas_image(token: str, request: Request, db: Session = Depen
     path = request.query_params.get("path")
     if not path:
         raise HTTPException(400, "缺少 path 參數")
-    if ".." in path:   # 前綴比對擋不住 ../ 回上層
+    # 前綴比對擋不住 ../ 回上層；連同 %2e%2e 等編碼寫法、反斜線一併擋（與登入版 /nas/image 同一套檢查）
+    if ".." in path or not nas_path_is_safe(path):
         raise HTTPException(403, "此連結無權存取該路徑")
 
     belongs, decided = await _path_belongs_to_camera(inv.camera_id, cam_token, path)

@@ -3,7 +3,7 @@
 
 涵蓋：
 - GET /cameras/nas/images：有 grant（含自我配對）才允許 admin fallback，否則 502。
-- GET /cameras/nas/image：viewable grant（含自我配對）才允許 admin fallback。
+- GET /cameras/nas/image：必須持有「路徑所屬相機」的 viewable grant（含自我配對）才允許 admin fallback，否則 404。
 - DELETE /cameras/{id}：非 admin 必須持有 CameraAccess，否則 403；有則可用 admin fallback token 刪除。
   symotus_admin 不受此限制。DELETE 是寫入操作，fallback 必須帶 admin@timelapse.com 在
   Camera Backend 的真實 camera_user_id（避開 camera-delete-backend-500 雷區——手造
@@ -118,6 +118,10 @@ def _patch(monkeypatch):
     monkeypatch.setattr(cameras_mod, "_get_admin_camera_token", _admin_token)
 
     monkeypatch.setattr(cameras_mod.httpx, "AsyncClient", FakeAsyncClient)
+
+    async def _serial(db, serial):   # nas/image 路徑序號 → camera_id（SN1 對到 51）
+        return {"SN1": 51}.get(serial)
+    monkeypatch.setattr(cameras_mod, "resolve_serial", _serial)
     monkeypatch.setattr(cameras_mod, "log_action", lambda *a, **k: None)
     monkeypatch.setattr(users_mod, "log_action", lambda *a, **k: None)
     FakeAsyncClient.get_status = 200
@@ -159,14 +163,13 @@ def test_nas_image_reseller_self_grant_ok(db):
     assert result.status_code == 200
 
 
-def test_nas_image_reseller_without_any_access_502(db):
+def test_nas_image_reseller_without_any_access_404(db):
     reseller = _user(db, 33, "reseller")
     req = FakeRequest({"path": "/homes/firmness/SN1/2026-08-31/a.jpg"})
     with pytest.raises(HTTPException) as e:
         asyncio.run(nas_image(req, current_user=reseller, db=db))
-    # 無任何 camera_access 列：accesses 為空，403 前置檢查 `accesses and not viewable` 不成立
-    # （accesses 本身是空 list），流程繼續但 viewable 也是空 → 不觸發 admin fallback → 502
-    assert e.value.status_code == 502
+    # 2026-12-09 hotfix：沒有這台相機的授權一律 404，不取 admin fallback token
+    assert e.value.status_code == 404
 
 
 # ── DELETE /cameras/{id} ─────────────────────────────────────────────────────

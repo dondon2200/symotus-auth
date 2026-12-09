@@ -46,6 +46,8 @@ def _no_own_token(monkeypatch):
     monkeypatch.setattr(cameras_mod, "get_camera_backend_token", _none)
     async def _no_admin(): return ""   # admin fallback 也拿不到（避免測試打真的網路）
     monkeypatch.setattr(cameras_mod, "_get_admin_camera_token", _no_admin)
+    async def _serial(db, serial): return 7   # 路徑序號對到 FakeAccess 的相機
+    monkeypatch.setattr(cameras_mod, "resolve_serial", _serial)
 
 
 def test_original_image_forbidden_for_stream_only():
