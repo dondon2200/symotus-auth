@@ -42,18 +42,28 @@ class _Resp:
         return self._body
 
 
+BAD_SHAPE: set = set()   # 要回傳形狀不符內容的 URL 結尾
+
+
 def _body_for(url, auth, params=None):
+    if any(url.endswith(s) for s in BAD_SHAPE):
+        return {"unexpected": "shape"}
     """模擬 Camera Backend：平台 token 看得到全部相機；本人 token 只看得到自己帳號名下（測試中為空）。"""
     plat = auth == "Bearer platform"
     if url.endswith("/api/cameras"):
-        return {"cameras": [{"id": 7, "project_id": 1}, {"id": 8, "project_id": 2}] if plat else []}
+        return {"cameras": [{"id": 7, "project_id": 25}, {"id": 8, "project_id": 2}] if plat else []}
     if url.endswith("/thumbnails/latest"):
         want = str((params or {}).get("ids", "7,8")).split(",")
         return {k: v for k, v in {"7": "a", "8": "b"}.items() if k in want} if plat else {}
     if url.endswith("/timer-status"):
         return {"cameras": [{"camera_id": 7}, {"camera_id": 8}] if plat else []}
     if url.endswith("/api/projects"):
-        return {"projects": [{"id": 1}, {"id": 2}] if plat else []}
+        # 模擬 CB 分頁：預設 limit=20、最大 100；全平台共 30 個專案
+        if not plat:
+            return {"projects": [], "total": 0}
+        skip, limit = int((params or {}).get("skip", 0)), min(int((params or {}).get("limit", 20)), 100)
+        allp = [{"id": i} for i in range(1, 31)]
+        return {"projects": allp[skip:skip + limit], "total": len(allp)}
     return {}
 
 
@@ -121,6 +131,13 @@ def member(env):
     set_member(s, m, env["org"], "reseller.sales")
     s.commit()
     return m
+
+
+@pytest.fixture(autouse=True)
+def _clear_bad_shape():
+    BAD_SHAPE.clear()
+    yield
+    BAD_SHAPE.clear()
 
 
 def _mode(env, mode):
@@ -302,7 +319,8 @@ def test_new_timer_status_member_org_camera_only(env, member):
 def test_new_projects_member_org_projects_only(env, member):
     _mode(env, "new")
     r = asyncio.run(cameras_mod.list_projects(current_user=member, db=env["s"]))
-    assert [p["id"] for p in r["projects"]] == [1]
+    assert [p["id"] for p in r["projects"]] == [25]   # 第 25 個在 CB 預設第一頁（20 筆）之外
+    assert r["total"] == 1
     assert _auths() == {"Bearer platform"}
 
 
@@ -313,3 +331,19 @@ def test_new_proxy_audit_has_backend_status(env):
                                              current_user=owner, db=s))
     [a] = _audit(s, "camera_write")
     assert "status=200" in a.detail
+
+
+def test_new_timer_status_bad_shape_fails_closed(env, member):
+    _mode(env, "new")
+    BAD_SHAPE.add("/timer-status")
+    r = asyncio.run(cameras_mod.get_timer_status(current_user=member, db=env["s"]))
+    assert r["cameras"] == [] and r["total"] == 0
+    assert "unexpected" not in r
+
+
+def test_new_projects_bad_shape_fails_closed(env, member):
+    _mode(env, "new")
+    BAD_SHAPE.add("/api/projects")
+    r = asyncio.run(cameras_mod.list_projects(current_user=member, db=env["s"]))
+    assert r["projects"] == [] and r["total"] == 0
+    assert "unexpected" not in r

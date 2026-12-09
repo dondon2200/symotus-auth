@@ -371,6 +371,9 @@ async def get_timer_status(
         )
     if resp.status_code == 200:
         data = resp.json()
+        if is_new and allowed_ids is not None and not (
+                isinstance(data, dict) and isinstance(data.get("cameras"), list)):
+            return {"cameras": [], "total": 0}   # new 模式 fail-closed：形狀不符不透傳平台全量
         if allowed_ids is not None and isinstance(data, dict) and isinstance(data.get("cameras"), list):
             allowed_set = set(allowed_ids) - locked_camera_ids(db)
             data["cameras"] = [c for c in data["cameras"] if c.get("camera_id") in allowed_set]
@@ -1575,12 +1578,31 @@ async def list_projects(
     if not cam_token:
         return {"projects": []}
     async with httpx.AsyncClient(timeout=15) as client:
-        resp = await client.get(
-            f"{CAMERA_BACKEND_URL}/api/projects",
-            headers={"Authorization": f"Bearer {cam_token}"},
-        )
-        if resp.status_code == 200:
-            data = resp.json()
+        if is_new:
+            # CB 的 /api/projects 預設 limit=20（最大 100），平台 token 看到全平台專案，
+            # 過濾前必須抓完整，否則使用者的專案會被截掉。skip 迴圈抓到 total，最多 50 頁。
+            projects: list = []
+            for _ in range(50):
+                resp = await client.get(
+                    f"{CAMERA_BACKEND_URL}/api/projects",
+                    headers={"Authorization": f"Bearer {cam_token}"},
+                    params={"skip": len(projects), "limit": 100},
+                )
+                page = resp.json() if resp.status_code == 200 else None
+                if not (isinstance(page, dict) and isinstance(page.get("projects"), list)):
+                    return {"projects": [], "total": 0}   # fail-closed：失敗或形狀不符不透傳
+                projects.extend(page["projects"])
+                total = page.get("total")
+                if not page["projects"] or (isinstance(total, int) and len(projects) >= total):
+                    break
+            data = {"projects": projects, "total": len(projects)}
+        else:
+            resp = await client.get(
+                f"{CAMERA_BACKEND_URL}/api/projects",
+                headers={"Authorization": f"Bearer {cam_token}"},
+            )
+            data = resp.json() if resp.status_code == 200 else None
+        if data is not None:
             if allowed_ids is not None and isinstance(data, dict) and isinstance(data.get("projects"), list):
                 # ProjectResponse 不含相機清單，反查 project→camera 對應後只留「至少
                 # 一台相機在 allowed_ids」的 project；admin token 另抓一次（cam_token
