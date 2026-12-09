@@ -5,6 +5,8 @@ description: 功能政策矩陣（3 角色 × 4 層級 × 功能鍵）的運作�
 
 # 功能政策
 
+> **子專案 3 起**：這套功能政策矩陣屬舊制，標為「子專案 3 清理時刪除」（切換為 `new` 並穩定後移除）。新端點的權限一律用 `permissions.gate.perm_gate(db, user, action, camera_id, path=...)`：`legacy` 時舊檢查照跑、`shadow` 另外比對新規則、`new` 由新規則判斷且 `g.legacy` 為 False（舊檢查放在 `if g.legacy:` 裡）。呼叫 Camera Backend 時用 `backend_token(db, user, legacy, use_platform=not g.legacy)`。前端對應 `useCameraPermissions`。除非在維護既有舊閘門，不要再新增 `FEATURE_DEFAULTS` 功能鍵。
+
 ## 模型
 - 層級順序 `LEVEL_ORDER = {stream_only:0, photos_stream:1, full:2, owner_only:3}`；`owner_only` 只是政策值，意思是「被分享者永遠不能用」。
 - 表 `feature_policies(feature_key UNIQUE, min_level, enabled, description, updated_by)`；預設在 `policies.py` 的 `FEATURE_DEFAULTS`（目前 12 鍵：`stream.view`、`photos.view`、`photos.download`、`timelapse.create`、`camera.settings`、`camera.control`、`camera.rename`、`camera.share`、`camera.unbind`、`camera.delete`、`device.replace`、`notify.subscribe`）。

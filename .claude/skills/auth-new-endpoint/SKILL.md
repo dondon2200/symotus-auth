@@ -21,6 +21,9 @@ def list_things(camera_id: int, db: Session = Depends(get_db), user: User = Depe
 - 對外公開的端點（分享連結、公開影片）放 `public_camera.py`／`jobs.py` 的 public 區，用 HMAC 簽章或 token，不吃 session。
 
 ## 閘門（缺一個就是資安洞）
+
+> **子專案 3 起，新端點的相機／組織權限一律用 `perm_gate`**（`permissions/gate.py`）：`with perm_gate(db, user, "settings", camera_id, path="PUT /cameras/{id}/x") as g:`，舊檢查包在 `if g.legacy:`；呼叫 Camera Backend 用 `backend_token(db, user, legacy, use_platform=not g.legacy)`；清單類端點在 new 模式要用平台 token 取全量再依可見範圍過濾。前端對應 `useCameraPermissions`。下面第 1、2 點的舊式檢查（`feature_for_write`、`level_allows`）標為「子專案 3 清理時刪除」，計費鎖機（第 3 點）不變。
+
 1. **相機存取**：先確認使用者對該 `camera_id` 有權（擁有、`camera_access` 授權、或 admin）。代理到 Camera Backend 時 token 順序是「自己 → 授權者 → admin」，admin fallback 只在有授權或本人是 admin 時允許（資安審查 F-3）。
 2. **寫入的功能層級**：寫入路徑要經 `feature_for_write(path)` 映射到功能鍵並用 `policies.level_allows` 檢查（F-5）。
 3. **計費鎖機**：任何路徑含 `{camera_id}` 的端點，要呼叫 `services.billing_v2.assert_camera_unlocked(db, user, camera_id)`，或在 `tests/test_billing_v2_lock_gate.py` 的 `EXEMPT` 登記並寫理由。該測試會盤點所有相機路由，漏掉就紅。
