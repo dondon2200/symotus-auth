@@ -211,7 +211,7 @@ def test_new_nas_image_locked_camera_403(nas):
     "/homes/firmness/SER7/%2e%2E%2fOTHER/a.jpg",     # 編碼的 ../
     "/homes/firmness/SER7/..%5cOTHER/a.jpg",         # 反斜線
     "/homes/firmness/SER%37/a.jpg",                  # 序號段含編碼
-    "/homes/firmness/SER7\..\a.jpg",
+    r"/homes/firmness/SER7\..\a.jpg",
 ])
 def test_serial_from_path_rejects_traversal(path):
     assert scope.serial_from_path(path) is None
