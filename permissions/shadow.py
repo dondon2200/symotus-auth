@@ -1,5 +1,7 @@
 """影子比對（規格 §6）：舊閘門照常決定放行與否，新規則只記錄差異。
 
+注意：新程式請改用 permissions.gate.perm_gate（new 模式由新規則判斷）；本模組的 shadow_gate 由 perm_gate 內部使用。
+
 用法：把既有閘門程式碼包在 `with shadow_gate(current_user, "<動作>", camera_id):` 裡。
 - 區塊正常結束 → 舊規則放行；區塊丟出 403／404 的 HTTPException → 舊規則拒絕（例外照常往外丟）。
 - 其他例外（例如 502）不是權限判斷，不比對。
@@ -130,8 +132,10 @@ def shadow_gate(user: User, action: str, camera_id: Optional[int] = None, *,
 
 def org_id_of(db, user_id) -> Optional[int]:
     """授權類閘門的目標組織：被授權帳號所屬的組織；帳號不存在或 id 格式不對回 None（新規則會判拒絕）。
-    只服務影子比對：非 shadow 模式不查，任何錯誤都回 None，絕不影響請求。"""
-    if perm_settings.get_engine_mode() != "shadow":
+    服務影子比對與 new 模式的授權閘門（perm_gate 的 target_org_id）：legacy 模式不查庫回 None；
+    任何錯誤都回 None（new 模式下 can_org 會回 missing_target 拒絕，等於 fail-closed）。
+    新程式的閘門請用 permissions.gate.perm_gate，不要直接用 shadow_gate。"""
+    if perm_settings.get_engine_mode() not in ("shadow", "new"):
         return None
     try:
         u = db.query(User).filter(User.id == int(user_id)).first()

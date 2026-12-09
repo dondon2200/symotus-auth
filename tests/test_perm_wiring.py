@@ -177,8 +177,8 @@ def test_legacy_mode_wiring_records_nothing(env):
 # ── 2026-12-07 擴大覆蓋：7 個閘門 ─────────────────────────────────────────────
 
 def _extra_tables(s):
-    from models import CameraAccessRequest, TimelapsJob
-    for t in (CameraAccessRequest.__table__, TimelapsJob.__table__):
+    from models import CameraAccessRequest, TimelapsJob, UserLineAccount
+    for t in (CameraAccessRequest.__table__, TimelapsJob.__table__, UserLineAccount.__table__):
         t.create(s.get_bind(), checkfirst=True)
 
 
@@ -213,7 +213,7 @@ def test_notify_subscribe(env):
         asyncio.run(cameras_mod.subscribe_online_notification(CAM, current_user=guest, db=s))
     assert e.value.status_code == 403
     d = _only_diff(s)
-    assert (d.action, d.legacy_result, d.new_result) == ("stream", "deny", "allow")
+    assert (d.action, d.legacy_result, d.new_result) == ("view", "deny", "allow")
 
 
 def test_unbind_by_owner_reseller(env):
@@ -226,8 +226,8 @@ def test_unbind_by_owner_reseller(env):
     assert (d.action, d.legacy_result, d.new_result) == ("device", "deny", "allow")
 
 
-def test_unbind_leaving_own_access_not_compared(env):
-    """end_user 解除綁定只是移除自己的授權，新規則沒有對應動作，不比對。"""
+def test_unbind_leaving_own_access_compared_as_view(env):
+    """end_user 解除綁定只是移除自己的授權：子專案 3 起以 view 比對（刻意，讓離開路徑也有新規則觀察）。"""
     s = env["s"]
     owner = _owner_reseller(env)
     eu = _customer(env)
@@ -235,7 +235,7 @@ def test_unbind_leaving_own_access_not_compared(env):
     result = asyncio.run(cameras_mod.unbind_camera(CAM, current_user=eu, db=s))
     assert result["success"] is True
     s.expire_all()
-    assert s.query(PermissionDiff).count() == 0
+    assert all(d.action == "view" for d in s.query(PermissionDiff).all())   # 不會有 device 比對
 
 
 def test_grant_to_managed_user(env):
@@ -294,3 +294,214 @@ def test_video_share(env):
     assert e.value.status_code == 404
     d = _only_diff(s)
     assert (d.action, d.legacy_result, d.new_result) == ("link", "deny", "allow")
+
+
+# ── 子專案 3：new 模式（新規則決定，舊檢查跳過）──────────────────────────────
+
+def _gate_denied(exc) -> bool:
+    """是否為 perm_gate 在 new 模式擲出的拒絕（相機不存在／權限不足（原因））。"""
+    d = exc.detail
+    return exc.status_code in (403, 404) and (d == "相機不存在" or str(d).startswith("權限不足（")
+                                              or (isinstance(d, dict) and d.get("code") == "CAMERA_LOCKED"))
+
+
+def _passes_gate(fn) -> None:
+    """跑到閘門之後的錯誤（打 Camera Backend、缺 token 等）不算數；只要不是閘門拒絕就算放行。"""
+    try:
+        r = fn()
+        if asyncio.iscoroutine(r):
+            asyncio.run(r)
+    except HTTPException as e:
+        assert not _gate_denied(e), e.detail
+    except Exception:
+        pass
+
+
+@pytest.fixture()
+def new_env(env):
+    ps.set_engine_mode(env["s"], "new")
+    return env
+
+
+def test_new_mode_stranger_gets_404(new_env):
+    s = new_env["s"]
+    stranger = add_user(s, 9, "reseller")
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(cameras_mod.get_camera(CAM, current_user=stranger, db=s))
+    assert e.value.status_code == 404
+    s.expire_all()
+    assert s.query(PermissionDiff).count() == 0      # new 模式不寫影子差異
+
+
+def test_new_mode_get_camera_allows_guest(new_env):
+    s = new_env["s"]
+    guest = add_user(s, 1)
+    grant_guest(s, CAM, guest.id, "stream_only"); s.commit()
+    _passes_gate(lambda: cameras_mod.get_camera(CAM, current_user=guest, db=s))
+
+
+def test_new_mode_proxy_write(new_env):
+    s = new_env["s"]
+    owner = add_user(s, 1, "reseller")
+    eu = add_user(s, 2, "end_user")
+    add_access(s, CAM, owner, owner.id)
+    add_access(s, CAM, eu, owner.id, "photos_stream")
+    set_member(s, eu, new_env["eu_org"], "end_user.manager")
+    grant_camera(s, CAM, new_env["eu_org"].id, new_env["org"].id, "full"); s.commit()
+    _passes_gate(lambda: cameras_mod.proxy_camera_api(CAM, FakeRequest("PUT"), path="timesnap",
+                                                      current_user=eu, db=s))
+
+
+def test_new_mode_delete_camera(new_env):
+    s = new_env["s"]
+    owner = add_user(s, 1, "reseller")
+    add_access(s, CAM, owner, owner.id)
+    set_member(s, owner, new_env["org"], "reseller.manager")
+    s.add(RolePolicy(feature_key="camera.delete.own", role="reseller", allowed=False)); s.commit()
+    invalidate_role_cache()
+    _passes_gate(lambda: cameras_mod.delete_camera(CAM, confirm=True, current_user=owner, db=s))
+
+
+def test_new_mode_nas_download(new_env):
+    s = new_env["s"]
+    owner = add_user(s, 1, "reseller")
+    guest = add_user(s, 2)
+    add_access(s, CAM, guest, owner.id, "stream_only", invitation_id=5)
+    grant_guest(s, CAM, guest.id, "photos_stream"); s.commit()
+    # 舊的等級檢查（stream_only 不能下載）在 new 模式必須跳過，不會得到「需要更高的授權等級」
+    try:
+        asyncio.run(cameras_mod.resolve_nas_token(s, guest, CAM, feature="photos.download"))
+    except HTTPException as e:
+        assert "需要更高的授權等級" not in str(e.detail)
+        assert not _gate_denied(e)
+
+
+def test_new_mode_create_camera(new_env):
+    s = new_env["s"]
+    owner = add_user(s, 1, "reseller")
+    set_member(s, owner, new_env["org"], "reseller.manager")
+    s.add(RolePolicy(feature_key="camera.create", role="reseller", allowed=False)); s.commit()
+    invalidate_role_cache()
+    _passes_gate(lambda: cameras_mod.create_camera(FakeRequest("POST"), current_user=owner, db=s))
+
+
+def test_new_mode_create_invitation(new_env):
+    from routers.invitations import CreateInvitationBody, create_invitation
+    s = new_env["s"]
+    owner = add_user(s, 1, "reseller")
+    add_access(s, CAM, owner, owner.id)
+    set_member(s, owner, new_env["org"], "reseller.manager")
+    s.add(RolePolicy(feature_key="camera.share.own", role="reseller", allowed=False)); s.commit()
+    invalidate_role_cache()
+    body = CreateInvitationBody(camera_id=CAM, camera_name="cam", permission_level="stream_only",
+                                is_public=True)
+    _passes_gate(lambda: create_invitation(body, db=s, current_user=owner))
+
+
+def test_new_mode_live_frame_url(new_env):
+    s = new_env["s"]
+    guest = add_user(s, 1)
+    grant_guest(s, CAM, guest.id, "photos_stream"); s.commit()
+    r = asyncio.run(cameras_mod.get_live_frame_url(CAM, current_user=guest, db=s))
+    assert "url" in r
+
+
+def test_new_mode_notify_subscribe_uses_view(new_env):
+    s = new_env["s"]
+    guest = add_user(s, 1)
+    grant_guest(s, CAM, guest.id, "stream_only"); s.commit()    # stream_only 有 view
+    _passes_gate(lambda: cameras_mod.subscribe_online_notification(CAM, current_user=guest, db=s))
+
+
+def test_new_mode_unbind_by_owner_reseller(new_env):
+    s = new_env["s"]
+    owner = _owner_reseller(new_env); s.commit()
+    _passes_gate(lambda: cameras_mod.unbind_camera(CAM, current_user=owner, db=s))
+
+
+def test_new_mode_unbind_leave_requires_view(new_env):
+    s = new_env["s"]
+    owner = _owner_reseller(new_env)
+    stranger = add_user(s, 5, "end_user")
+    add_access(s, CAM, stranger, owner.id, "full"); s.commit()   # 離開路徑，但新規則看不到這台相機
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(cameras_mod.unbind_camera(CAM, current_user=stranger, db=s))
+    assert e.value.status_code == 404
+
+
+def test_new_mode_grant_to_managed_user(new_env):
+    from routers.users import grant_access_to_managed_user
+    s = new_env["s"]
+    owner = _owner_reseller(new_env)
+    _customer(new_env)
+    for key in ("account.grant_access", "camera.share.own"):
+        s.add(RolePolicy(feature_key=key, role="reseller", allowed=False))
+    s.commit(); invalidate_role_cache()
+    r = asyncio.run(grant_access_to_managed_user({"camera_id": CAM, "user_id": 2}, db=s, current_user=owner))
+    assert r["status"] == "created"
+
+
+def test_new_mode_grant_camera_access(new_env):
+    from routers.users import grant_camera_access
+    s = new_env["s"]
+    owner = _owner_reseller(new_env)
+    _customer(new_env); s.commit()
+    r = grant_camera_access(CAM, {"user_id": 2}, db=s, current_user=owner)
+    assert r["message"] == "已分配相機存取權"       # target_org_id 有接上，合法代理商授權給旗下客戶通過
+
+
+def test_new_mode_grant_to_other_org_denied(new_env):
+    from routers.users import grant_camera_access
+    s = new_env["s"]
+    owner = _owner_reseller(new_env)
+    other_org = create_org(s, "別家客戶", "end_user")
+    x = add_user(s, 6, "end_user"); set_member(s, x, other_org, "end_user.manager"); s.commit()
+    with pytest.raises(HTTPException) as e:
+        grant_camera_access(CAM, {"user_id": 6}, db=s, current_user=owner)
+    assert e.value.status_code == 403
+
+
+def test_new_mode_approve_access_request(new_env):
+    from models import CameraAccessRequest
+    from routers.access_requests import ApproveBody, approve_access_request
+    s = new_env["s"]
+    _extra_tables(s)
+    owner = _owner_reseller(new_env)
+    eu = _customer(new_env)
+    req = CameraAccessRequest(camera_id=CAM, requester_id=eu.id, status="pending")
+    s.add(req); s.commit()
+    r = asyncio.run(approve_access_request(req.id, ApproveBody(), db=s, current_user=owner))
+    assert r["status"] == "approved"                  # req 有載入、後續寫入照常
+
+
+def test_new_mode_approve_missing_request_is_404(new_env):
+    from routers.access_requests import ApproveBody, approve_access_request
+    s = new_env["s"]
+    _extra_tables(s)
+    owner = _owner_reseller(new_env); s.commit()
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(approve_access_request(999, ApproveBody(), db=s, current_user=owner))
+    assert e.value.status_code == 404
+
+
+def test_new_mode_video_share(new_env):
+    from models import TimelapsJob
+    from routers.jobs import VideoShareRequest, create_video_share
+    s = new_env["s"]
+    _extra_tables(s)
+    owner = _owner_reseller(new_env)
+    other = add_user(s, 3, "reseller")
+    s.add(TimelapsJob(user_id=other.id, job_id="j1", camera_id=CAM, status="completed")); s.commit()
+    r = create_video_share(VideoShareRequest(kind="camera", job_id="j1"), db=s, current_user=owner)
+    assert r["url"]
+
+
+def test_org_id_of_by_mode(env):
+    from permissions.shadow import org_id_of
+    s = env["s"]
+    _customer(env); s.commit()
+    assert org_id_of(s, 2) == env["eu_org"].id           # shadow
+    ps.set_engine_mode(s, "new")
+    assert org_id_of(s, 2) == env["eu_org"].id           # new
+    ps.set_engine_mode(s, "legacy")
+    assert org_id_of(s, 2) is None                       # legacy 不查庫

@@ -27,7 +27,9 @@ from routers.auth import _rate_limit
 from schemas import utc_iso
 from services.access_request_notifier import notify_decision, notify_new_request
 from services.billing_v2 import assert_camera_unlocked
-from permissions.shadow import org_id_of, shadow_gate
+import permissions.settings as perm_settings
+from permissions.gate import perm_gate
+from permissions.shadow import org_id_of
 
 router = APIRouter(prefix="/access-requests", tags=["access-requests"])
 logger = logging.getLogger(__name__)
@@ -233,10 +235,10 @@ class ApproveBody(BaseModel):
     permission_level: str = "photos_stream"
 
 
-def _load_for_decision(db: Session, req_id: int, current_user: User) -> CameraAccessRequest:
+def _load_for_decision(db: Session, req_id: int, current_user: User, check_perm: bool = True) -> CameraAccessRequest:
     req = db.query(CameraAccessRequest).filter(CameraAccessRequest.id == req_id).first()
-    # 無權處理的人不該知道這筆請求存在 → 一律 404
-    if not req or not _can_decide(db, current_user, req.camera_id):
+    # 無權處理的人不該知道這筆請求存在 → 一律 404（check_perm=False 時權限已由 perm_gate 判斷）
+    if not req or (check_perm and not _can_decide(db, current_user, req.camera_id)):
         raise HTTPException(404, "請求不存在")
     if req.status != "pending":
         raise HTTPException(409, detail={"code": "REQUEST_ALREADY_DECIDED", "message": "這筆請求已經處理過了"})
@@ -255,10 +257,14 @@ async def approve_access_request(
         raise HTTPException(400, "未知的權限模式")
     # 影子比對：核准申請 → 新規則的 grant（相機授權給申請者所屬的組織）
     _req0 = db.query(CameraAccessRequest).filter(CameraAccessRequest.id == req_id).first()
-    with shadow_gate(current_user, "grant", _req0.camera_id if _req0 else None,
-                     target_org_id=org_id_of(db, _req0.requester_id) if _req0 else None,
-                     path="POST /access-requests/{id}/approve"):
-        req = _load_for_decision(db, req_id, current_user)
+    if _req0 is None and perm_settings.get_engine_mode() == "new":
+        # new 模式：請求不存在不該被 perm_gate 判成 403（missing_target），維持舊行為回 404
+        raise HTTPException(404, "請求不存在")
+    with perm_gate(db, current_user, "grant", _req0.camera_id if _req0 else None,
+                   target_org_id=org_id_of(db, _req0.requester_id) if _req0 else None,
+                   path="POST /access-requests/{id}/approve") as g:
+        # req 後面還要用；new 模式略過 _can_decide（權限已由 perm_gate 判斷），仍保留 404／409 狀態檢查
+        req = _load_for_decision(db, req_id, current_user, check_perm=g.legacy)
     requester = db.query(User).filter(User.id == req.requester_id).first()
     if not requester or not requester.is_active:
         raise HTTPException(400, "請求者的帳號已停用或不存在")

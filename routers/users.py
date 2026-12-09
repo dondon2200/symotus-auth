@@ -9,7 +9,8 @@ from audit import log_action
 from role_policies import require_feature, role_allows
 from services.billing_v2 import assert_camera_unlocked
 from share_guard import assert_can_share, level_within, shareable_level
-from permissions.shadow import org_id_of, shadow_gate
+from permissions.gate import perm_gate
+from permissions.shadow import org_id_of
 
 router = APIRouter(prefix="/reseller", tags=["reseller"])
 
@@ -175,10 +176,10 @@ async def grant_access_to_managed_user(
     相機歸屬以 Camera Backend 實際回應驗證（非 admin 需 200），受眾限旗下或已授權過的人。"""
     # 影子比對：直接授權給某個帳號 → 新規則的 grant（相機授權給該帳號所屬的組織）
     _cam = body.get("camera_id")
-    with shadow_gate(current_user, "grant", _cam if isinstance(_cam, int) else None,
-                     target_org_id=org_id_of(db, body.get("user_id")), path="POST /reseller/camera-access"):
+    with perm_gate(db, current_user, "grant", _cam if isinstance(_cam, int) else None,
+                   target_org_id=org_id_of(db, body.get("user_id")), path="POST /reseller/camera-access") as g:
         # 角色政策：直接授權（account.grant_access）或分享自己相機（camera.share.own）任一允許即過閘
-        if not (role_allows(db, "account.grant_access", current_user) or role_allows(db, "camera.share.own", current_user)):
+        if g.legacy and not (role_allows(db, "account.grant_access", current_user) or role_allows(db, "camera.share.own", current_user)):
             raise HTTPException(403, "此角色沒有「直接授權相機給旗下帳號」的權限")
         camera_id = body.get("camera_id")
         user_id = body.get("user_id")
@@ -196,12 +197,12 @@ async def grant_access_to_managed_user(
             CameraAccess.granted_by == current_user.id,
             CameraAccess.user_id == user_id,
         ).first() is not None
-        if (current_user.role != "symotus_admin"
+        if (g.legacy and current_user.role != "symotus_admin"
                 and target.reseller_id != current_user.id and not already_granted):
             raise HTTPException(403, "僅能授權給旗下或已授權過的使用者（其他人請用邀請連結）")
 
-        # 相機歸屬：用自己的 camera token 實測（admin 免驗）
-        if current_user.role != "symotus_admin":
+        # 相機歸屬：用自己的 camera token 實測（admin 免驗）；new 模式由 perm_gate 判斷，略過
+        if g.legacy and current_user.role != "symotus_admin":
             from routers.cameras import get_camera_backend_token, CAMERA_BACKEND_URL
             import httpx
             tok = await get_camera_backend_token(current_user)
@@ -256,15 +257,16 @@ def grant_camera_access(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role("reseller", "symotus_admin"))
 ):
-    with shadow_gate(current_user, "grant", camera_id, target_org_id=org_id_of(db, body.get("user_id")),
-                     path="POST /reseller/cameras/{id}/access"):
-        assert_camera_unlocked(db, current_user, camera_id)  # 計費 v2：鎖定相機不可再分配
-        # 子專案 1：只能分配自己能分享的相機（修補前不檢查歸屬）；新列等級為欄位預設 photos_stream
-        assert_can_share(db, current_user, camera_id, "photos_stream")
-        user_id = body.get("user_id")
-        user = db.query(User).filter(User.id == user_id, User.reseller_id == current_user.id).first()
-        if not user:
-            raise HTTPException(404, "使用者不存在或不屬於你")
+    user_id = body.get("user_id")  # 後面建立授權列要用，與權限無關，兩種模式都要取
+    with perm_gate(db, current_user, "grant", camera_id, target_org_id=org_id_of(db, user_id),
+                   path="POST /reseller/cameras/{id}/access") as g:
+        if g.legacy:
+            assert_camera_unlocked(db, current_user, camera_id)  # 計費 v2：鎖定相機不可再分配
+            # 子專案 1：只能分配自己能分享的相機（修補前不檢查歸屬）；新列等級為欄位預設 photos_stream
+            assert_can_share(db, current_user, camera_id, "photos_stream")
+            user = db.query(User).filter(User.id == user_id, User.reseller_id == current_user.id).first()
+            if not user:
+                raise HTTPException(404, "使用者不存在或不屬於你")
     existing = db.query(CameraAccess).filter(
         CameraAccess.camera_id == camera_id,
         CameraAccess.user_id == user_id
