@@ -432,7 +432,7 @@ async def shutdown():
         logger.warning(f"shutdown_gdrive_jobs: {e}")
 
 
-from routers import auth, invites, users, support, admin, jobs, cameras, line_webhook, invitations, public_camera, billing, line_bind, role_policy_api, access_requests, permission_admin
+from routers import auth, invites, users, support, admin, jobs, cameras, line_webhook, invitations, public_camera, billing, line_bind, role_policy_api, access_requests, permission_admin, me_permissions
 app.include_router(auth.router)
 app.include_router(invites.router)
 app.include_router(users.router)
@@ -441,6 +441,7 @@ app.include_router(support.router)
 app.include_router(permission_admin.router)
 app.include_router(admin.router)
 app.include_router(role_policy_api.router)
+app.include_router(me_permissions.router)  # /me/permissions；與 /role-policies/me 不相交
 app.include_router(jobs.router)
 app.include_router(billing.router)  # 前綴 /billing 與 cameras 的 /cameras 不相交，順序對兩者無影響
 app.include_router(public_camera.router)  # 必須在 cameras 前（避免 /{camera_id}/{path} catch-all 攔截）
