@@ -342,7 +342,7 @@ def test_backend_token_new_mode_skips_legacy_resolver(s, monkeypatch):
     async def legacy():
         raise AssertionError("new 模式不該走舊的 token 找法")
     u = add_user(s, 1)
-    assert asyncio.run(backend_token(s, u, legacy)) == "platform"
+    assert asyncio.run(backend_token(s, u, legacy, use_platform=True)) == "platform"
 
 
 def test_backend_token_shadow_uses_legacy(s):
@@ -350,10 +350,10 @@ def test_backend_token_shadow_uses_legacy(s):
 
     async def legacy():
         return "old"
-    assert asyncio.run(backend_token(s, add_user(s, 1), legacy)) == "old"
+    assert asyncio.run(backend_token(s, add_user(s, 1), legacy, use_platform=False)) == "old"
 
 
 def test_backend_token_legacy_uses_legacy(s):
     async def legacy():
         return "old"
-    assert asyncio.run(backend_token(s, add_user(s, 1), legacy)) == "old"
+    assert asyncio.run(backend_token(s, add_user(s, 1), legacy, use_platform=False)) == "old"

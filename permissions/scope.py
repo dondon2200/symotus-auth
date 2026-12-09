@@ -152,22 +152,31 @@ async def platform_camera_token(db: Session) -> str:
     """平台帳號 admin@timelapse.com 的 Camera Backend token，帶真實 camera_user_id。
 
     不可用 user_id=0：Camera Backend 對寫入帶 0 的 token 會 500（camera-delete-backend-500 雷區）。
-    找不到平台帳號或 camera_user_id 為空／0 時 fallback 1；仍換不到 token 就丟 502，絕不退回 0。"""
+    找不到平台帳號或 camera_user_id 為空／0 時 fallback 1（並記警告）；
+    換不到 token 或連線失敗一律丟 502，絕不退回 0。"""
     import routers.cameras as cameras_mod   # 延後匯入，避免循環
     admin = db.query(User).filter(User.camera_email == "admin@timelapse.com",
                                   User.camera_user_id.isnot(None)).first()
-    uid = (admin.camera_user_id if admin else None) or 1
-    # 暫時物件只用來帶參數，不加入 session
-    tok = await cameras_mod.get_camera_backend_token(
-        User(role="symotus_admin", camera_email="admin@timelapse.com", camera_user_id=uid))
+    uid = admin.camera_user_id if admin else None
+    if not uid:
+        logger.warning("scope: 找不到 admin@timelapse.com 的 camera_user_id，平台 token 改用 1")
+        uid = 1
+    try:
+        # 暫時物件只用來帶參數，不加入 session
+        tok = await cameras_mod.get_camera_backend_token(
+            User(role="symotus_admin", camera_email="admin@timelapse.com", camera_user_id=uid))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("scope: 取平台 token 失敗：%s", e)
+        raise HTTPException(502, "無法取得平台 Camera Backend token（連線失敗）")
     if not tok:
         raise HTTPException(502, "無法取得平台 Camera Backend token（請確認 admin@timelapse.com 帳號與 camera_user_id）")
     return tok
 
 
-async def backend_token(db: Session, user: User, legacy) -> str:
-    """閘門通過後取 Camera Backend token。new 模式一律用平台 token（不呼叫 legacy）；
-    legacy／shadow 呼叫原本的找法 legacy()（零參數協程函式），行為完全不變。"""
-    if perm_settings.get_engine_mode() == "new":
+async def backend_token(db: Session, user: User, legacy, use_platform: bool) -> str:
+    """閘門通過後取 Camera Backend token。use_platform 由呼叫端依閘門結果傳入（not g.legacy），
+    不在這裡再讀一次模式，避免「new 閘門＋legacy token」。
+    use_platform 為真一律用平台 token（不呼叫 legacy）；否則呼叫原本的找法 legacy()（零參數協程函式）。"""
+    if use_platform:
         return await platform_camera_token(db)
     return await legacy()

@@ -31,12 +31,30 @@ class FakeRequest:
 
 class _Resp:
     status_code = 200
-    content = b"{}"
     text = "{}"
     headers = {"content-type": "application/json"}
 
+    def __init__(self, body=None):
+        self._body = {} if body is None else body
+        self.content = b"{}"
+
     def json(self):
-        return {}
+        return self._body
+
+
+def _body_for(url, auth, params=None):
+    """模擬 Camera Backend：平台 token 看得到全部相機；本人 token 只看得到自己帳號名下（測試中為空）。"""
+    plat = auth == "Bearer platform"
+    if url.endswith("/api/cameras"):
+        return {"cameras": [{"id": 7, "project_id": 1}, {"id": 8, "project_id": 2}] if plat else []}
+    if url.endswith("/thumbnails/latest"):
+        want = str((params or {}).get("ids", "7,8")).split(",")
+        return {k: v for k, v in {"7": "a", "8": "b"}.items() if k in want} if plat else {}
+    if url.endswith("/timer-status"):
+        return {"cameras": [{"camera_id": 7}, {"camera_id": 8}] if plat else []}
+    if url.endswith("/api/projects"):
+        return {"projects": [{"id": 1}, {"id": 2}] if plat else []}
+    return {}
 
 
 class _RecordingClient:
@@ -50,8 +68,9 @@ class _RecordingClient:
         return False
 
     async def _rec(self, method, url, **k):
-        CALLS.append((method.upper(), url, (k.get("headers") or {}).get("Authorization")))
-        return _Resp()
+        auth = (k.get("headers") or {}).get("Authorization")
+        CALLS.append((method.upper(), url, auth))
+        return _Resp(_body_for(url, auth, k.get("params")))
 
     async def get(self, url, **k): return await self._rec("GET", url, **k)
     async def post(self, url, **k): return await self._rec("POST", url, **k)
@@ -90,6 +109,18 @@ def env(monkeypatch):
     yield dict(s=s, owner=owner, org=org)
     s.close()
     ps.invalidate(); reset_throttle(); invalidate_cache(); invalidate_role_cache()
+
+
+@pytest.fixture()
+def member(env):
+    """只靠組織成員資格（reseller.member）看得到 CAM 7，沒有任何 camera_access；CAM 8 屬別的組織。"""
+    s = env["s"]
+    other = create_org(s, "乙代理", "reseller")
+    set_ownership(s, 8, other.id)
+    m = add_user(s, 2, "reseller")
+    set_member(s, m, env["org"], "reseller.sales")
+    s.commit()
+    return m
 
 
 def _mode(env, mode):
@@ -232,3 +263,53 @@ def test_new_mode_platform_token_missing_fails_5xx_not_uid0(env, monkeypatch):
                                                  current_user=owner, db=s))
     assert e.value.status_code == 502
     assert CALLS == []
+
+
+# ── 清單類端點（沒有單台閘門）：new 模式平台 token 抓全量，再依 visible 過濾 ──
+
+def test_new_list_cameras_member_sees_own_org_only(env, member):
+    _mode(env, "new")
+    r = asyncio.run(cameras_mod.list_cameras(current_user=member, db=env["s"]))
+    assert [c["id"] for c in r["cameras"]] == [7]
+    assert _auths() == {"Bearer platform"}
+
+
+def test_legacy_list_cameras_member_sees_nothing(env, member):
+    r = asyncio.run(cameras_mod.list_cameras(current_user=member, db=env["s"]))
+    assert r["cameras"] == []
+    assert "Bearer platform" not in _auths()
+
+
+def test_new_thumbnails_member_org_camera_only(env, member):
+    _mode(env, "new")
+    r = asyncio.run(cameras_mod.get_thumbnails(ids="7,8", current_user=member, db=env["s"]))
+    assert list(r) == ["7"]
+    assert _auths() == {"Bearer platform"}
+
+
+def test_legacy_thumbnails_member_nothing(env, member):
+    r = asyncio.run(cameras_mod.get_thumbnails(ids="7,8", current_user=member, db=env["s"]))
+    assert r == {}
+
+
+def test_new_timer_status_member_org_camera_only(env, member):
+    _mode(env, "new")
+    r = asyncio.run(cameras_mod.get_timer_status(current_user=member, db=env["s"]))
+    assert [c["camera_id"] for c in r["cameras"]] == [7]
+    assert _auths() == {"Bearer platform"}
+
+
+def test_new_projects_member_org_projects_only(env, member):
+    _mode(env, "new")
+    r = asyncio.run(cameras_mod.list_projects(current_user=member, db=env["s"]))
+    assert [p["id"] for p in r["projects"]] == [1]
+    assert _auths() == {"Bearer platform"}
+
+
+def test_new_proxy_audit_has_backend_status(env):
+    _mode(env, "new")
+    s, owner = env["s"], env["owner"]
+    asyncio.run(cameras_mod.proxy_camera_api(CAM, FakeRequest("PUT"), path="timesnap",
+                                             current_user=owner, db=s))
+    [a] = _audit(s, "camera_write")
+    assert "status=200" in a.detail

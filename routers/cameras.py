@@ -22,8 +22,9 @@ from policies import level_allows, feature_for_write
 from role_policies import role_allows
 import permissions.settings as perm_settings
 from permissions.gate import perm_gate
-from permissions.scope import backend_token
-from permissions.scope import allowed_camera_ids, resolve_serial, serial_from_path
+from permissions.scope import (
+    allowed_camera_ids, backend_token, platform_camera_token, resolve_serial, serial_from_path,
+)
 from permissions.actions import action_for_proxy, feature_to_action
 from services.billing_v2 import (
     assert_camera_unlocked, billing_field, camera_billing_flags, get_lock_map, locked_camera_ids,
@@ -244,11 +245,35 @@ async def list_cameras(
     db: Session = Depends(get_db),
 ):
     """取得用戶可存取的相機列表（Auth Service 控制權限）"""
+    is_new = perm_settings.get_engine_mode() == "new"   # 同一請求只讀一次模式
     allowed_ids = get_allowed_camera_ids(current_user, db)
-    cam_token = await get_camera_backend_token(current_user)
+    cam_token = "" if is_new else await get_camera_backend_token(current_user)
     admin_token_holder = {"t": None}  # admin fallback token，lazy 取一次共用
 
-    if cam_token:
+    if is_new:
+        # new 模式：平台 token 抓全量，再依新規則的可見範圍過濾（組織成員資格不在 camera_access，
+        # 不能靠本人 token／granter 補查）。allowed_ids=None 只代表不限範圍（平台管理員）。
+        plat = await platform_camera_token(db)
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.get(
+                f"{CAMERA_BACKEND_URL}/api/cameras",
+                headers={"Authorization": f"Bearer {plat}"},
+                params={"limit": 1000},
+            )
+        if resp.status_code != 200:
+            raise HTTPException(resp.status_code, "Camera Backend 錯誤")
+        cameras = resp.json().get("cameras", [])
+        if allowed_ids is not None:
+            allowed_set = set(allowed_ids)
+            cameras = [c for c in cameras if c.get("id") in allowed_set]
+        grants = {a.camera_id: a for a in db.query(CameraAccess).filter(
+            CameraAccess.user_id == current_user.id).all()}
+        for c in cameras:
+            a = grants.get(c.get("id"))
+            c["is_shared"] = bool(a and a.granted_by != current_user.id)
+            if a:
+                c["permission_level"] = a.permission_level or "photos_stream"
+    elif cam_token:
         # 有 camera token：直接從 Camera Backend 拿自己的相機列表
         async with httpx.AsyncClient(timeout=15) as client:
             resp = await client.get(
@@ -288,7 +313,7 @@ async def list_cameras(
 
     # 額外：把 camera_access 裡的授權相機也加進來（reseller 接受邀請後）
     shared_ids = set(c.get("id") for c in cameras)
-    shared_accesses = db.query(CameraAccess).filter(
+    shared_accesses = [] if is_new else db.query(CameraAccess).filter(
         CameraAccess.user_id == current_user.id
     ).all()
     for access in shared_accesses:
@@ -327,12 +352,16 @@ async def get_timer_status(
     db: Session = Depends(get_db),
 ):
     """取得所有相機定時開關機倒數狀態"""
+    is_new = perm_settings.get_engine_mode() == "new"
     allowed_ids = get_allowed_camera_ids(current_user, db)
-    cam_token = await get_camera_backend_token(current_user)
-    if not cam_token:
-        # 無自有 token（如 reseller 未設 camera_email）：退回 admin token，
-        # 下方仍會依 allowed_ids 過濾，不會洩漏非授權相機的排程。
-        cam_token = await _get_admin_camera_token()
+    if is_new:
+        cam_token = await platform_camera_token(db)   # 下方仍依 allowed_ids 過濾
+    else:
+        cam_token = await get_camera_backend_token(current_user)
+        if not cam_token:
+            # 無自有 token（如 reseller 未設 camera_email）：退回 admin token，
+            # 下方仍會依 allowed_ids 過濾，不會洩漏非授權相機的排程。
+            cam_token = await _get_admin_camera_token()
     if not cam_token:
         return {"timers": []}
     async with httpx.AsyncClient(timeout=15) as client:
@@ -371,8 +400,10 @@ async def get_thumbnails(
     if not requested_ids:
         return {}
 
-    cam_token = await get_camera_backend_token(current_user)
+    is_new = perm_settings.get_engine_mode() == "new"
+    cam_token = await platform_camera_token(db) if is_new else await get_camera_backend_token(current_user)
     # 先用自己的 backend token 拿；拿得到的是自己 backend 帳號擁有的相機
+    # （new 模式是平台 token，已含全部相機，也不做下面的逐 id 補查）
     result: dict = {}
     if cam_token:
         async with httpx.AsyncClient(timeout=15) as client:
@@ -392,7 +423,7 @@ async def get_thumbnails(
     # Camera Backend 依 backend 帳號擁有權過濾：自己 token 的 200 回應會「缺漏」
     # 不屬於自己的相機（如 LINE 帳號，相機綁在 admin 名下、僅靠 camera_access 授權），
     # 所以必須逐 id 補查，不能只在整個請求失敗時才 fallback。
-    missing = [i for i in requested_ids if str(i) not in result]
+    missing = [] if is_new else [i for i in requested_ids if str(i) not in result]
     if missing:
         # F-3：非 admin 僅對「有 camera_access grant 的相機」允許 admin fallback
         if current_user.role == "symotus_admin":
@@ -436,7 +467,7 @@ async def create_camera(
         tok = await get_camera_backend_token(current_user)
         # 若沒有自己的 token（reseller 尚未設 camera_email），用 admin fallback
         return tok or await _get_admin_camera_token()
-    cam_token = await backend_token(db, current_user, _legacy_token)
+    cam_token = await backend_token(db, current_user, _legacy_token, use_platform=not g.legacy)
     if not cam_token:
         raise HTTPException(502, "無法取得 Camera Backend token，請確認 camera_email 設定")
     body = await request.body()
@@ -508,7 +539,7 @@ async def get_camera(
         if not tok and allow_fallback:
             tok = await _get_admin_camera_token()
         return tok
-    cam_token = await backend_token(db, current_user, _legacy_token)
+    cam_token = await backend_token(db, current_user, _legacy_token, use_platform=not g.legacy)
     if not g.legacy:
         allow_fallback = False   # new 模式已是平台 token，不再逐層退回授權人／admin token
     if not cam_token:
@@ -836,7 +867,7 @@ async def unbind_camera(
     #     admin fallback 僅作用於「自己的相機」，不放寬到他人相機。
     async def _legacy_token():
         return (await get_camera_backend_token(current_user)) or await _get_admin_camera_token()
-    cam_token = await backend_token(db, current_user, _legacy_token)
+    cam_token = await backend_token(db, current_user, _legacy_token, use_platform=not g.legacy)
     async with httpx.AsyncClient(timeout=10) as client:
         resp = await client.post(
             f"{CAMERA_BACKEND_URL}/api/cameras/{camera_id}/unbind",
@@ -926,7 +957,7 @@ async def delete_camera(
             admin_camera_user_id = (admin_user.camera_user_id if admin_user and admin_user.camera_user_id else 1)
             tok = await _get_admin_camera_token(user_id=admin_camera_user_id)
         return tok
-    cam_token = await backend_token(db, current_user, _legacy_token)
+    cam_token = await backend_token(db, current_user, _legacy_token, use_platform=not g.legacy)
     if not cam_token:
         raise HTTPException(403, "無法取得可刪除此相機的有效憑證")
 
@@ -970,7 +1001,7 @@ async def resolve_nas_token(db: Session, current_user: User, camera_id, feature:
     with perm_gate(db, current_user, feature_to_action(feature), int(camera_id), path=f"NAS {feature}") as g:
         async def _legacy_token():
             return await _resolve_nas_token(db, current_user, camera_id, feature, check_level=g.legacy)
-        return await backend_token(db, current_user, _legacy_token)
+        return await backend_token(db, current_user, _legacy_token, use_platform=not g.legacy)
 
 
 async def _resolve_nas_token(db: Session, current_user: User, camera_id, feature: str,
@@ -1227,11 +1258,7 @@ async def _nas_image_new(request: Request, current_user: User, db: Session):
         raise HTTPException(404, "相機不存在")
     is_thumb = str(request.query_params.get("thumbnail", "")).lower() in ("1", "true", "yes")
     with perm_gate(db, current_user, "view" if is_thumb else "download", cam_id, path="GET /cameras/nas/image"):
-        async def _legacy_token():
-            return await get_camera_backend_token(current_user) or await _get_admin_camera_token()
-        cam_token = await backend_token(db, current_user, _legacy_token)
-    if not cam_token:
-        raise HTTPException(502, "無法取得 Camera Backend token")
+        cam_token = await platform_camera_token(db)   # 此函式只在 new 模式進來，閘門通過後一律平台 token
     from fastapi.responses import StreamingResponse
     async with httpx.AsyncClient(timeout=30) as client:
         resp = await client.get(
@@ -1484,7 +1511,7 @@ async def proxy_camera_api(
         if not tok and allow_fallback:
             tok = await _get_admin_camera_token()
         return tok
-    cam_token = await backend_token(db, current_user, _legacy_token)
+    cam_token = await backend_token(db, current_user, _legacy_token, use_platform=not g.legacy)
     if not g.legacy:
         allow_fallback = False   # new 模式已是平台 token，403/404 不再退回授權人／admin token
     body = await request.body()
@@ -1525,7 +1552,7 @@ async def proxy_camera_api(
     if not g.legacy and request.method not in ("GET", "HEAD"):
         # new 模式 Camera Backend 只看到平台帳號，真正的操作者記在 auth 稽核
         log_action(db, current_user, "camera_write", "camera", camera_id,
-                   f"path={path or '(rename)'} method={request.method}")
+                   f"path={path or '(rename)'} method={request.method} status={resp.status_code}")
         db.commit()
     return JSONResponse(status_code=resp.status_code, content=resp.json() if resp.content else {})
 
@@ -1536,11 +1563,15 @@ async def list_projects(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    is_new = perm_settings.get_engine_mode() == "new"
     allowed_ids = get_allowed_camera_ids(current_user, db)
-    cam_token = await get_camera_backend_token(current_user)
-    if not cam_token:
-        # 無自有 token：退回 admin token，下方仍依 allowed_ids 過濾 project 清單。
-        cam_token = await _get_admin_camera_token()
+    if is_new:
+        cam_token = await platform_camera_token(db)   # 下方仍依 allowed_ids 過濾
+    else:
+        cam_token = await get_camera_backend_token(current_user)
+        if not cam_token:
+            # 無自有 token：退回 admin token，下方仍依 allowed_ids 過濾 project 清單。
+            cam_token = await _get_admin_camera_token()
     if not cam_token:
         return {"projects": []}
     async with httpx.AsyncClient(timeout=15) as client:
@@ -1554,7 +1585,7 @@ async def list_projects(
                 # ProjectResponse 不含相機清單，反查 project→camera 對應後只留「至少
                 # 一台相機在 allowed_ids」的 project；admin token 另抓一次（cam_token
                 # 可能是 reseller 自己的 token，不能拿來查全量相機）。
-                admin_tok = await _get_admin_camera_token()
+                admin_tok = cam_token if is_new else await _get_admin_camera_token()
                 pmap = await _admin_camera_project_map(admin_tok)
                 allowed_set = set(allowed_ids)
                 data["projects"] = [
