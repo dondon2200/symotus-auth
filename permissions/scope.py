@@ -16,6 +16,7 @@ from urllib.parse import unquote
 from typing import Optional
 
 import httpx
+from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 import permissions.settings as perm_settings
@@ -145,3 +146,28 @@ async def resolve_serial(db: Session, serial: str) -> Optional[int]:
             if _needs_refresh(db, serial):
                 await _refresh_serial_cache()
     return serial_to_camera_id(db, serial)
+
+
+async def platform_camera_token(db: Session) -> str:
+    """平台帳號 admin@timelapse.com 的 Camera Backend token，帶真實 camera_user_id。
+
+    不可用 user_id=0：Camera Backend 對寫入帶 0 的 token 會 500（camera-delete-backend-500 雷區）。
+    找不到平台帳號或 camera_user_id 為空／0 時 fallback 1；仍換不到 token 就丟 502，絕不退回 0。"""
+    import routers.cameras as cameras_mod   # 延後匯入，避免循環
+    admin = db.query(User).filter(User.camera_email == "admin@timelapse.com",
+                                  User.camera_user_id.isnot(None)).first()
+    uid = (admin.camera_user_id if admin else None) or 1
+    # 暫時物件只用來帶參數，不加入 session
+    tok = await cameras_mod.get_camera_backend_token(
+        User(role="symotus_admin", camera_email="admin@timelapse.com", camera_user_id=uid))
+    if not tok:
+        raise HTTPException(502, "無法取得平台 Camera Backend token（請確認 admin@timelapse.com 帳號與 camera_user_id）")
+    return tok
+
+
+async def backend_token(db: Session, user: User, legacy) -> str:
+    """閘門通過後取 Camera Backend token。new 模式一律用平台 token（不呼叫 legacy）；
+    legacy／shadow 呼叫原本的找法 legacy()（零參數協程函式），行為完全不變。"""
+    if perm_settings.get_engine_mode() == "new":
+        return await platform_camera_token(db)
+    return await legacy()

@@ -287,3 +287,73 @@ def test_new_jobs_shared_ids_need_download(s):
     add_access(s, 3, u, u.id, "full")            # 舊表自配對，新規則不認
     s.commit()
     assert sorted(jobs_mod._shared_camera_ids(u, s)) == [7]
+
+
+# ── Task 5：平台 token（new 模式）──────────────────────────────────────────
+
+from fastapi import HTTPException as _HTTPExc
+from permissions.scope import backend_token, platform_camera_token
+
+
+def test_platform_token_uses_real_admin_uid(s, monkeypatch):
+    seen = {}
+
+    async def fake(user):
+        seen["email"], seen["uid"], seen["role"] = user.camera_email, user.camera_user_id, user.role
+        return "tok"
+    monkeypatch.setattr(cameras_mod, "get_camera_backend_token", fake)
+    add_user(s, 5, "symotus_admin", camera_email="admin@timelapse.com", camera_user_id=7)
+    assert asyncio.run(platform_camera_token(s)) == "tok"
+    assert seen["uid"] == 7 and seen["role"] == "symotus_admin"
+    assert seen["email"] == "admin@timelapse.com"
+
+
+def test_platform_token_never_uid_zero(s, monkeypatch):
+    seen = {}
+
+    async def fake(user):
+        seen["uid"] = user.camera_user_id
+        return "tok"
+    monkeypatch.setattr(cameras_mod, "get_camera_backend_token", fake)
+    # 找不到平台帳號，或帳號的 camera_user_id 是 0／空：一律 fallback 1，不可送 0
+    asyncio.run(platform_camera_token(s))
+    assert seen["uid"] == 1
+    add_user(s, 5, "symotus_admin", camera_email="admin@timelapse.com", camera_user_id=0)
+    asyncio.run(platform_camera_token(s))
+    assert seen["uid"] == 1
+
+
+def test_platform_token_empty_raises_502(s, monkeypatch):
+    async def fake(user):
+        return ""
+    monkeypatch.setattr(cameras_mod, "get_camera_backend_token", fake)
+    with pytest.raises(_HTTPExc) as e:
+        asyncio.run(platform_camera_token(s))
+    assert e.value.status_code == 502
+
+
+def test_backend_token_new_mode_skips_legacy_resolver(s, monkeypatch):
+    ps.set_engine_mode(s, "new")
+
+    async def fake(user):
+        return "platform"
+    monkeypatch.setattr(cameras_mod, "get_camera_backend_token", fake)
+
+    async def legacy():
+        raise AssertionError("new 模式不該走舊的 token 找法")
+    u = add_user(s, 1)
+    assert asyncio.run(backend_token(s, u, legacy)) == "platform"
+
+
+def test_backend_token_shadow_uses_legacy(s):
+    ps.set_engine_mode(s, "shadow")
+
+    async def legacy():
+        return "old"
+    assert asyncio.run(backend_token(s, add_user(s, 1), legacy)) == "old"
+
+
+def test_backend_token_legacy_uses_legacy(s):
+    async def legacy():
+        return "old"
+    assert asyncio.run(backend_token(s, add_user(s, 1), legacy)) == "old"

@@ -22,6 +22,7 @@ from policies import level_allows, feature_for_write
 from role_policies import role_allows
 import permissions.settings as perm_settings
 from permissions.gate import perm_gate
+from permissions.scope import backend_token
 from permissions.scope import allowed_camera_ids, resolve_serial, serial_from_path
 from permissions.actions import action_for_proxy, feature_to_action
 from services.billing_v2 import (
@@ -430,10 +431,12 @@ async def create_camera(
     with perm_gate(db, current_user, "pair", None, path="POST /cameras") as g:
         if g.legacy and not role_allows(db, "camera.create", current_user):
             raise HTTPException(403, "此角色沒有「新增／配對相機」的權限")
-    cam_token = await get_camera_backend_token(current_user)
-    # 若沒有自己的 token（reseller 尚未設 camera_email），用 admin fallback
-    if not cam_token:
-        cam_token = await _get_admin_camera_token()
+
+    async def _legacy_token():
+        tok = await get_camera_backend_token(current_user)
+        # 若沒有自己的 token（reseller 尚未設 camera_email），用 admin fallback
+        return tok or await _get_admin_camera_token()
+    cam_token = await backend_token(db, current_user, _legacy_token)
     if not cam_token:
         raise HTTPException(502, "無法取得 Camera Backend token，請確認 camera_email 設定")
     body = await request.body()
@@ -487,8 +490,6 @@ async def get_camera(
                 raise HTTPException(403, "無此相機的存取權限")
             assert_camera_unlocked(db, current_user, camera_id)
 
-    cam_token = await get_camera_backend_token(current_user)
-
     # 若沒有 cam_token，試 camera_access granter 的 token（分享相機的擁有者）
     access = db.query(CameraAccess).filter(
         CameraAccess.camera_id == camera_id,
@@ -496,13 +497,20 @@ async def get_camera(
     ).first()
     # F-3：僅當有 camera_access grant 或為 admin 時，才允許 granter/admin fallback
     allow_fallback = (access is not None) or current_user.role == "symotus_admin"
-    if not cam_token and access and access.granted_by:
-        owner = db.query(User).filter(User.id == access.granted_by).first()
-        if owner:
-            cam_token = await get_camera_backend_token(owner)
-    # 最後 fallback admin（僅 grant/admin）
-    if not cam_token and allow_fallback:
-        cam_token = await _get_admin_camera_token()
+
+    async def _legacy_token():
+        tok = await get_camera_backend_token(current_user)
+        if not tok and access and access.granted_by:
+            owner = db.query(User).filter(User.id == access.granted_by).first()
+            if owner:
+                tok = await get_camera_backend_token(owner)
+        # 最後 fallback admin（僅 grant/admin）
+        if not tok and allow_fallback:
+            tok = await _get_admin_camera_token()
+        return tok
+    cam_token = await backend_token(db, current_user, _legacy_token)
+    if not g.legacy:
+        allow_fallback = False   # new 模式已是平台 token，不再逐層退回授權人／admin token
     if not cam_token:
         raise HTTPException(403, "無此相機的存取權限")
     async with httpx.AsyncClient(timeout=15) as client:
@@ -826,9 +834,9 @@ async def unbind_camera(
     # (B) 自己配對的相機（granted_by == self 或無 grant）：真正呼叫 Camera Backend unbind。
     #     token 依序：自己的 → admin fallback（涵蓋 admin-fallback 配對、無 camera_email 的情況）。
     #     admin fallback 僅作用於「自己的相機」，不放寬到他人相機。
-    cam_token = await get_camera_backend_token(current_user)
-    if not cam_token:
-        cam_token = await _get_admin_camera_token()
+    async def _legacy_token():
+        return (await get_camera_backend_token(current_user)) or await _get_admin_camera_token()
+    cam_token = await backend_token(db, current_user, _legacy_token)
     async with httpx.AsyncClient(timeout=10) as client:
         resp = await client.post(
             f"{CAMERA_BACKEND_URL}/api/cameras/{camera_id}/unbind",
@@ -836,7 +844,8 @@ async def unbind_camera(
             json={},
         )
         # 自己 token 被 Camera Backend 拒（非真正擁有者）→ 用 admin fallback 再試一次
-        if resp.status_code == 403:
+        # （new 模式已是平台 token，不重試）
+        if resp.status_code == 403 and g.legacy:
             admin_tok = await _get_admin_camera_token()
             if admin_tok and admin_tok != cam_token:
                 resp = await client.post(
@@ -845,6 +854,10 @@ async def unbind_camera(
                     json={},
                 )
         if resp.status_code == 200:
+            if not g.legacy:   # new 模式 Camera Backend 只看到平台帳號，操作者以 auth 稽核為準
+                log_action(db, current_user, "camera_unbind", "camera", camera_id,
+                           f"method=POST status={resp.status_code}")
+                db.commit()
             if access:  # 同步清掉自己這筆 camera_access，避免殘留死記錄
                 db.delete(access)
                 db.commit()
@@ -902,15 +915,18 @@ async def delete_camera(
                     raise HTTPException(403, "無此相機的存取權限")
 
     # token：自己的 → 借 granter token（F-13，排除自我授權）→ admin fallback
-    cam_token = await get_camera_backend_token(current_user)
-    if not cam_token:
-        cam_token = await _try_granter_token(camera_id, access, current_user, db)
-    if not cam_token:
-        # camera-delete-backend-500 雷區：DELETE 對 CB 是寫入操作，user_id=0 的假造 token
-        # 會 500。查 admin@timelapse.com 在 CB 的真實 camera_user_id（無值 fallback 1）。
-        admin_user = db.query(User).filter(User.camera_email == "admin@timelapse.com").first()
-        admin_camera_user_id = (admin_user.camera_user_id if admin_user and admin_user.camera_user_id else 1)
-        cam_token = await _get_admin_camera_token(user_id=admin_camera_user_id)
+    async def _legacy_token():
+        tok = await get_camera_backend_token(current_user)
+        if not tok:
+            tok = await _try_granter_token(camera_id, access, current_user, db)
+        if not tok:
+            # camera-delete-backend-500 雷區：DELETE 對 CB 是寫入操作，user_id=0 的假造 token
+            # 會 500。查 admin@timelapse.com 在 CB 的真實 camera_user_id（無值 fallback 1）。
+            admin_user = db.query(User).filter(User.camera_email == "admin@timelapse.com").first()
+            admin_camera_user_id = (admin_user.camera_user_id if admin_user and admin_user.camera_user_id else 1)
+            tok = await _get_admin_camera_token(user_id=admin_camera_user_id)
+        return tok
+    cam_token = await backend_token(db, current_user, _legacy_token)
     if not cam_token:
         raise HTTPException(403, "無法取得可刪除此相機的有效憑證")
 
@@ -935,6 +951,9 @@ async def delete_camera(
 
     log_action(db, current_user, "camera.delete", "camera", camera_id,
                f"shared={shared} granter={access.granted_by if shared else '-'} status={resp.status_code}")
+    if not g.legacy:   # new 模式另記一筆統一格式的操作者稽核（Camera Backend 只看到平台帳號）
+        log_action(db, current_user, "camera_delete", "camera", camera_id,
+                   f"method=DELETE status={resp.status_code}")
     db.commit()
 
     # 清掉所有殘留的 camera_access，避免死記錄
@@ -949,7 +968,9 @@ async def resolve_nas_token(db: Session, current_user: User, camera_id, feature:
     if not camera_id:
         return await _resolve_nas_token(db, current_user, camera_id, feature)
     with perm_gate(db, current_user, feature_to_action(feature), int(camera_id), path=f"NAS {feature}") as g:
-        return await _resolve_nas_token(db, current_user, camera_id, feature, check_level=g.legacy)
+        async def _legacy_token():
+            return await _resolve_nas_token(db, current_user, camera_id, feature, check_level=g.legacy)
+        return await backend_token(db, current_user, _legacy_token)
 
 
 async def _resolve_nas_token(db: Session, current_user: User, camera_id, feature: str,
@@ -1206,7 +1227,9 @@ async def _nas_image_new(request: Request, current_user: User, db: Session):
         raise HTTPException(404, "相機不存在")
     is_thumb = str(request.query_params.get("thumbnail", "")).lower() in ("1", "true", "yes")
     with perm_gate(db, current_user, "view" if is_thumb else "download", cam_id, path="GET /cameras/nas/image"):
-        cam_token = await get_camera_backend_token(current_user) or await _get_admin_camera_token()
+        async def _legacy_token():
+            return await get_camera_backend_token(current_user) or await _get_admin_camera_token()
+        cam_token = await backend_token(db, current_user, _legacy_token)
     if not cam_token:
         raise HTTPException(502, "無法取得 Camera Backend token")
     from fastapi.responses import StreamingResponse
@@ -1450,15 +1473,20 @@ async def proxy_camera_api(
                        f"path={path or '(rename)'} method={request.method}")
             db.commit()
 
-    cam_token = await get_camera_backend_token(current_user)
-    # 若沒有自己的 token，嘗試用 camera_access granter 的 token
-    if not cam_token and access and access.granted_by:
-        owner = db.query(User).filter(User.id == access.granted_by).first()
-        if owner:
-            cam_token = await get_camera_backend_token(owner)
-    # 最後 fallback 到 admin token（僅 grant/admin）
-    if not cam_token and allow_fallback:
-        cam_token = await _get_admin_camera_token()
+    async def _legacy_token():
+        tok = await get_camera_backend_token(current_user)
+        # 若沒有自己的 token，嘗試用 camera_access granter 的 token
+        if not tok and access and access.granted_by:
+            owner = db.query(User).filter(User.id == access.granted_by).first()
+            if owner:
+                tok = await get_camera_backend_token(owner)
+        # 最後 fallback 到 admin token（僅 grant/admin）
+        if not tok and allow_fallback:
+            tok = await _get_admin_camera_token()
+        return tok
+    cam_token = await backend_token(db, current_user, _legacy_token)
+    if not g.legacy:
+        allow_fallback = False   # new 模式已是平台 token，403/404 不再退回授權人／admin token
     body = await request.body()
     headers = {"Authorization": f"Bearer {cam_token}", "Content-Type": "application/json"}
     target_url = f"{CAMERA_BACKEND_URL}/api/cameras/{camera_id}" + (f"/{path}" if path else "")
@@ -1494,6 +1522,11 @@ async def proxy_camera_api(
                     content=body,
                     params=dict(request.query_params),
                 )
+    if not g.legacy and request.method not in ("GET", "HEAD"):
+        # new 模式 Camera Backend 只看到平台帳號，真正的操作者記在 auth 稽核
+        log_action(db, current_user, "camera_write", "camera", camera_id,
+                   f"path={path or '(rename)'} method={request.method}")
+        db.commit()
     return JSONResponse(status_code=resp.status_code, content=resp.json() if resp.content else {})
 
 # ── Projects proxy ─────────────────────────────────────────────────────────────
