@@ -12,7 +12,10 @@ from pydantic import BaseModel, Field, field_validator
 
 from database import get_db
 from models import User, TimelapsJob, CameraAccess
+import permissions.settings as perm_settings
+from permissions.engine import can as perm_can
 from permissions.gate import perm_gate
+from permissions.scope import allowed_camera_ids
 from auth import (get_current_user, create_gdrive_oauth_ticket, decode_gdrive_oauth_ticket,
                   create_video_ticket, decode_video_ticket,
                   create_video_share_ticket, decode_video_share_ticket)
@@ -39,6 +42,12 @@ def _shared_camera_ids(current_user: User, db: Session) -> list[int]:
     2026-11-30（R-018）：任務頁改以相機為中心後，客戶（被分享的一方）每月要拿影片做報告，
     但影片是擁有者或管理員做的——只看「誰建立」的話客戶永遠看不到。等級門檻沿用
     routers/cameras.py 對 timelapse-jobs 清單的規則：僅預覽觀看（stream_only）不能下載，所以也不列出。"""
+    if perm_settings.get_engine_mode() == "new":
+        # new 模式：可見相機裡、新規則允許下載的（鎖機、職務一併計入）
+        ids = allowed_camera_ids(db, current_user)
+        if ids is None:   # 平台不限範圍：列出有任務的相機即可，這裡沿用「全部可看」由 _can_view_all 處理
+            return []
+        return [c for c in ids if perm_can(db, current_user, "download", c).allowed]
     rows = db.query(CameraAccess).filter(CameraAccess.user_id == current_user.id).all()
     return [a.camera_id for a in rows
             if a.granted_by == current_user.id or level_allows(db, "photos.download", a.permission_level)]

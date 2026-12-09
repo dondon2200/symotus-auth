@@ -20,7 +20,9 @@ from auth import get_current_user, to_backend_role
 from audit import log_action
 from policies import level_allows, feature_for_write
 from role_policies import role_allows
+import permissions.settings as perm_settings
 from permissions.gate import perm_gate
+from permissions.scope import allowed_camera_ids, resolve_serial, serial_from_path
 from permissions.actions import action_for_proxy, feature_to_action
 from services.billing_v2 import (
     assert_camera_unlocked, billing_field, camera_billing_flags, get_lock_map, locked_camera_ids,
@@ -110,11 +112,7 @@ def get_allowed_camera_ids(user: User, db: Session) -> Optional[list[int]]:
     - reseller/end_user: 只能看 camera_access 表裡授權的相機（範圍由 camera_access 統一控管；
       reseller 配對相機時 create_camera 會自動建對應 grant，見下方）
     """
-    if user.role == "symotus_admin":
-        return None  # 不限制
-    # reseller/end_user 只能看被授權的相機
-    accesses = db.query(CameraAccess).filter(CameraAccess.user_id == user.id).all()
-    return [a.camera_id for a in accesses]
+    return allowed_camera_ids(db, user)   # new 模式走新規則；legacy／shadow 維持 camera_access
 
 
 async def _get_admin_camera_token(user_id: int = 0) -> str:
@@ -1199,6 +1197,32 @@ async def list_nas_images_backend(cam_token: str, camera_id, params: dict):
         })
 
 
+async def _nas_image_new(request: Request, current_user: User, db: Session):
+    """new 模式：路徑取序號 → 相機 → 新規則閘門（縮圖 view、原圖 download，含鎖機）→ 轉發。"""
+    path = request.query_params.get("path") or request.query_params.get("file_path") or ""
+    serial = serial_from_path(path)
+    cam_id = await resolve_serial(db, serial) if serial else None
+    if cam_id is None:
+        raise HTTPException(404, "相機不存在")
+    is_thumb = str(request.query_params.get("thumbnail", "")).lower() in ("1", "true", "yes")
+    with perm_gate(db, current_user, "view" if is_thumb else "download", cam_id, path="GET /cameras/nas/image"):
+        cam_token = await get_camera_backend_token(current_user) or await _get_admin_camera_token()
+    if not cam_token:
+        raise HTTPException(502, "無法取得 Camera Backend token")
+    from fastapi.responses import StreamingResponse
+    async with httpx.AsyncClient(timeout=30) as client:
+        resp = await client.get(
+            f"{CAMERA_BACKEND_URL}/api/camera/nas/image",
+            headers={"Authorization": f"Bearer {cam_token}"},
+            params=dict(request.query_params),
+        )
+        return StreamingResponse(
+            content=iter([resp.content]),
+            status_code=resp.status_code,
+            media_type=resp.headers.get("content-type", "image/jpeg"),
+        )
+
+
 @router.get("/nas/image")
 async def nas_image(
     request: Request,
@@ -1206,6 +1230,8 @@ async def nas_image(
     db: Session = Depends(get_db),
 ):
     """NAS 單張照片 proxy"""
+    if perm_settings.get_engine_mode() == "new":
+        return await _nas_image_new(request, current_user, db)
     # 計費 v2：只帶路徑，以 serial 反查是否屬於鎖定相機（serial 在暫停／結束時寫入訂閱）
     if current_user.role != "symotus_admin" and locked_serial_in_path(
             db, request.query_params.get("path") or request.query_params.get("file_path") or ""):
