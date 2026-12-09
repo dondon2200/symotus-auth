@@ -229,6 +229,32 @@ def test_new_nas_image_traversal_404(nas):
     assert nas.gate_calls == []
 
 
+def test_new_nas_image_non_serial_admin_org_allowed(nas):
+    """沒有序號的相機（正式站 83 號）路徑不是 /homes/firmness/{serial}/：admin 組織可讀，不經相機閘門。"""
+    import httpx
+    admin_org = create_org(nas, "Symotus", "admin")
+    a = add_user(nas, 1, "symotus_admin"); set_member(nas, a, admin_org, "admin.sysadmin"); nas.commit()
+    with pytest.raises(httpx.ConnectError):      # 放行後才會打 Camera Backend
+        _call(nas, a, path="/homes/james/ipcam/10_03_40_020.jpg")
+    assert nas.gate_calls == []
+
+
+def test_new_nas_image_non_serial_guest_404(nas):
+    """被分享者持有別台相機的授權，也不能讀非序號版型的路徑。"""
+    u = add_user(nas, 2); grant_guest(nas, CAM, u.id, "photos_stream"); nas.commit()
+    with pytest.raises(HTTPException) as e:
+        _call(nas, u, path="/homes/james/ipcam/10_03_40_020.jpg")
+    assert e.value.status_code == 404 and e.value.detail == "相機不存在"
+
+
+def test_new_nas_image_non_serial_traversal_404_even_for_admin(nas):
+    admin_org = create_org(nas, "Symotus", "admin")
+    a = add_user(nas, 1, "symotus_admin"); set_member(nas, a, admin_org, "admin.sysadmin"); nas.commit()
+    with pytest.raises(HTTPException) as e:
+        _call(nas, a, path="/homes/james/ipcam/../../etc/a.jpg")
+    assert e.value.status_code == 404
+
+
 # ── 快取：單飛、退避、不被空清單覆蓋 ────────────────────────────
 
 def test_concurrent_resolve_fetches_once(s, monkeypatch):

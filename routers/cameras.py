@@ -22,6 +22,7 @@ from policies import level_allows, feature_for_write
 from role_policies import role_allows
 import permissions.settings as perm_settings
 from permissions.gate import perm_gate
+from permissions.engine import visible_camera_ids
 from permissions.scope import (
     allowed_camera_ids, backend_token, platform_camera_token, resolve_serial, serial_from_path,
     nas_path_is_safe,
@@ -1276,13 +1277,18 @@ def _nas_image_request(request: Request) -> tuple:
 async def _nas_image_new(request: Request, current_user: User, db: Session):
     """new 模式：路徑取序號 → 相機 → 新規則閘門（縮圖 view、原圖 download，含鎖機）→ 轉發。"""
     _path, serial, is_thumb, params = _nas_image_request(request)
-    cam_id = await resolve_serial(db, serial) if serial else None   # 非序號版型對不到相機 → 404
-    if cam_id is None:
-        raise HTTPException(404, "相機不存在")
-    with perm_gate(db, current_user, "view" if is_thumb else "download", cam_id, path="GET /cameras/nas/image") as g:
-        if g.legacy:   # 呼叫端讀到 new 後模式又退回 shadow：此函式沒有舊檢查，不可用平台 token
+    if serial is None:
+        # 非序號版型（沒有序號的相機，如正式站 83 號）：Camera Backend 對這類相機忽略 camera_id、
+        # 一律回同一個預設目錄，路徑無法可靠對到某一台相機，所以不做相機閘門，
+        # 只放行可見範圍不受限的 admin 組織（與舊邏輯「非序號路徑只有 admin 能讀」一致）。
+        if visible_camera_ids(db, current_user) is not None:
             raise HTTPException(404, "相機不存在")
-        cam_token = await platform_camera_token(db)   # 此函式只在 new 模式進來，閘門通過後一律平台 token
+        cam_token = await platform_camera_token(db)
+    else:
+        cam_id = await resolve_serial(db, serial)
+        if cam_id is None:
+            raise HTTPException(404, "相機不存在")
+        cam_token = await _nas_image_gate(db, current_user, cam_id, is_thumb)
     from fastapi.responses import StreamingResponse
     async with httpx.AsyncClient(timeout=30) as client:
         resp = await client.get(
@@ -1295,6 +1301,14 @@ async def _nas_image_new(request: Request, current_user: User, db: Session):
             status_code=resp.status_code,
             media_type=resp.headers.get("content-type", "image/jpeg"),
         )
+
+
+async def _nas_image_gate(db: Session, current_user: User, cam_id: int, is_thumb: bool) -> str:
+    """new 模式序號路徑的相機閘門；通過回平台 token。"""
+    with perm_gate(db, current_user, "view" if is_thumb else "download", cam_id, path="GET /cameras/nas/image") as g:
+        if g.legacy:   # 呼叫端讀到 new 後模式又退回 shadow：此函式沒有舊檢查，不可用平台 token
+            raise HTTPException(404, "相機不存在")
+        return await platform_camera_token(db)   # 此函式只在 new 模式進來，閘門通過後一律平台 token
 
 
 @router.get("/nas/image")
