@@ -235,7 +235,8 @@ def test_unbind_leaving_own_access_compared_as_view(env):
     result = asyncio.run(cameras_mod.unbind_camera(CAM, current_user=eu, db=s))
     assert result["success"] is True
     s.expire_all()
-    assert all(d.action == "view" for d in s.query(PermissionDiff).all())   # 不會有 device 比對
+    [d] = s.query(PermissionDiff).all()                                    # 剛好一筆 view，沒有 device 比對
+    assert d.action == "view"
 
 
 def test_grant_to_managed_user(env):
@@ -298,22 +299,42 @@ def test_video_share(env):
 
 # ── 子專案 3：new 模式（新規則決定，舊檢查跳過）──────────────────────────────
 
-def _gate_denied(exc) -> bool:
-    """是否為 perm_gate 在 new 模式擲出的拒絕（相機不存在／權限不足（原因））。"""
-    d = exc.detail
-    return exc.status_code in (403, 404) and (d == "相機不存在" or str(d).startswith("權限不足（")
-                                              or (isinstance(d, dict) and d.get("code") == "CAMERA_LOCKED"))
+class _NoNetwork:
+    """取代 httpx.AsyncClient：任何連線都丟 ConnectError，代表「已過閘門、到了打 Camera Backend 那一步」。"""
+    def __init__(self, *a, **k):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+    async def _boom(self, *a, **k):
+        import httpx
+        raise httpx.ConnectError("測試用：不連外")
+
+    get = post = put = delete = request = _boom
+
+
+@pytest.fixture()
+def fake_backend(monkeypatch):
+    async def tok(*a, **k):
+        return "tok"
+    monkeypatch.setattr(cameras_mod, "get_camera_backend_token", tok)
+    monkeypatch.setattr(cameras_mod, "_get_admin_camera_token", tok)
+    monkeypatch.setattr(cameras_mod.httpx, "AsyncClient", _NoNetwork)
 
 
 def _passes_gate(fn) -> None:
-    """跑到閘門之後的錯誤（打 Camera Backend、缺 token 等）不算數；只要不是閘門拒絕就算放行。"""
+    """要求跑過閘門：只容許「打 Camera Backend 時連線失敗」；
+    任何 403／404（含舊檢查的訊息）與 NameError／AttributeError 等程式錯誤都算失敗。"""
+    import httpx
     try:
         r = fn()
         if asyncio.iscoroutine(r):
             asyncio.run(r)
-    except HTTPException as e:
-        assert not _gate_denied(e), e.detail
-    except Exception:
+    except httpx.ConnectError:
         pass
 
 
@@ -333,14 +354,14 @@ def test_new_mode_stranger_gets_404(new_env):
     assert s.query(PermissionDiff).count() == 0      # new 模式不寫影子差異
 
 
-def test_new_mode_get_camera_allows_guest(new_env):
+def test_new_mode_get_camera_allows_guest(new_env, fake_backend):
     s = new_env["s"]
     guest = add_user(s, 1)
     grant_guest(s, CAM, guest.id, "stream_only"); s.commit()
     _passes_gate(lambda: cameras_mod.get_camera(CAM, current_user=guest, db=s))
 
 
-def test_new_mode_proxy_write(new_env):
+def test_new_mode_proxy_write(new_env, fake_backend):
     s = new_env["s"]
     owner = add_user(s, 1, "reseller")
     eu = add_user(s, 2, "end_user")
@@ -352,7 +373,7 @@ def test_new_mode_proxy_write(new_env):
                                                       current_user=eu, db=s))
 
 
-def test_new_mode_delete_camera(new_env):
+def test_new_mode_delete_camera(new_env, fake_backend):
     s = new_env["s"]
     owner = add_user(s, 1, "reseller")
     add_access(s, CAM, owner, owner.id)
@@ -362,21 +383,17 @@ def test_new_mode_delete_camera(new_env):
     _passes_gate(lambda: cameras_mod.delete_camera(CAM, confirm=True, current_user=owner, db=s))
 
 
-def test_new_mode_nas_download(new_env):
+def test_new_mode_nas_download(new_env, fake_backend):
     s = new_env["s"]
     owner = add_user(s, 1, "reseller")
     guest = add_user(s, 2)
     add_access(s, CAM, guest, owner.id, "stream_only", invitation_id=5)
     grant_guest(s, CAM, guest.id, "photos_stream"); s.commit()
-    # 舊的等級檢查（stream_only 不能下載）在 new 模式必須跳過，不會得到「需要更高的授權等級」
-    try:
-        asyncio.run(cameras_mod.resolve_nas_token(s, guest, CAM, feature="photos.download"))
-    except HTTPException as e:
-        assert "需要更高的授權等級" not in str(e.detail)
-        assert not _gate_denied(e)
+    # 舊的等級檢查（stream_only 不能下載）在 new 模式必須跳過，能走到打 Camera Backend 才算過
+    _passes_gate(lambda: cameras_mod.resolve_nas_token(s, guest, CAM, feature="photos.download"))
 
 
-def test_new_mode_create_camera(new_env):
+def test_new_mode_create_camera(new_env, fake_backend):
     s = new_env["s"]
     owner = add_user(s, 1, "reseller")
     set_member(s, owner, new_env["org"], "reseller.manager")
@@ -385,7 +402,7 @@ def test_new_mode_create_camera(new_env):
     _passes_gate(lambda: cameras_mod.create_camera(FakeRequest("POST"), current_user=owner, db=s))
 
 
-def test_new_mode_create_invitation(new_env):
+def test_new_mode_create_invitation(new_env, fake_backend):
     from routers.invitations import CreateInvitationBody, create_invitation
     s = new_env["s"]
     owner = add_user(s, 1, "reseller")
@@ -406,14 +423,16 @@ def test_new_mode_live_frame_url(new_env):
     assert "url" in r
 
 
-def test_new_mode_notify_subscribe_uses_view(new_env):
+def test_new_mode_notify_subscribe_uses_view(new_env, fake_backend):
     s = new_env["s"]
     guest = add_user(s, 1)
     grant_guest(s, CAM, guest.id, "stream_only"); s.commit()    # stream_only 有 view
-    _passes_gate(lambda: cameras_mod.subscribe_online_notification(CAM, current_user=guest, db=s))
+    _extra_tables(s)
+    r = asyncio.run(cameras_mod.subscribe_online_notification(CAM, current_user=guest, db=s))
+    assert r["subscribed"] is False and r["needs_line"] is True   # 過了閘門才會走到「需要綁 LINE」
 
 
-def test_new_mode_unbind_by_owner_reseller(new_env):
+def test_new_mode_unbind_by_owner_reseller(new_env, fake_backend):
     s = new_env["s"]
     owner = _owner_reseller(new_env); s.commit()
     _passes_gate(lambda: cameras_mod.unbind_camera(CAM, current_user=owner, db=s))
