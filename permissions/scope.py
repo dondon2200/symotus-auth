@@ -8,9 +8,11 @@
   `/api/cameras` 清單，欄位 `device_serial_id` → `id`），快取沒有再退到訂閱表。
   清單取不到時不丟錯，視為查無此相機（呼叫端回 404）。
 """
+import asyncio
 import logging
 import re
 import time
+from urllib.parse import unquote
 from typing import Optional
 
 import httpx
@@ -24,12 +26,14 @@ logger = logging.getLogger(__name__)
 
 SERIAL_CACHE_TTL = 300
 SERIAL_MISS_RETRY = 30     # 新相機剛建立時，查不到的序號最多每 30 秒重抓一次
-_serial_cache: dict = {"map": {}, "at": 0.0}
-_PATH_RE = re.compile(r"/homes/firmness/([^/]+)/")
+_serial_cache: dict = {"map": {}, "at": 0.0, "tried": 0.0}
+_refresh_lock: Optional[asyncio.Lock] = None   # 延後建立，避免綁到別的 event loop
+_refresh_lock_loop = None
+_PATH_RE = re.compile(r"^/homes/firmness/([^/]+)/")
 
 
 def invalidate_serial_cache() -> None:
-    _serial_cache["map"], _serial_cache["at"] = {}, 0.0
+    _serial_cache["map"], _serial_cache["at"], _serial_cache["tried"] = {}, 0.0, 0.0
 
 
 def allowed_camera_ids(db: Session, user: User) -> Optional[list]:
@@ -43,17 +47,35 @@ def allowed_camera_ids(db: Session, user: User) -> Optional[list]:
 
 
 def serial_from_path(path: str) -> Optional[str]:
-    """NAS 路徑 /homes/firmness/{serial}/... 取出序號。"""
-    m = _PATH_RE.search(f"{path or ''}/")
-    return m.group(1) if m else None
+    """NAS 路徑 /homes/firmness/{serial}/... 取出序號；路徑不安全時回 None（呼叫端回 404）。
+
+    原始路徑會整串轉給 Camera Backend，所以必須擋掉「閘門判斷的序號」與「後端實際讀的目錄」
+    不一致的寫法：錨定在開頭、任一段是 . 或 ..、含反斜線，連同反覆 URL 解碼後的結果都要通過。"""
+    raw = path or ""
+    forms, cur = [raw], raw
+    for _ in range(5):                       # 多重編碼（%252e）逐層解開
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        forms.append(nxt)
+        cur = nxt
+    else:
+        return None                          # 解了五層還在變，視為惡意
+    for f in forms:
+        if "\\" in f or any(seg in (".", "..") for seg in f.split("/")):
+            return None
+    m = _PATH_RE.match(raw)
+    if not m or "%" in m.group(1):
+        return None
+    return m.group(1)
 
 
-async def _fetch_camera_list() -> list:
-    """以平台 token 取 Camera Backend 完整相機清單；失敗回空清單。"""
+async def _fetch_camera_list() -> Optional[list]:
+    """以平台 token 取 Camera Backend 完整相機清單；失敗回 None。"""
     import routers.cameras as cameras_mod   # 延後匯入，避免循環
     tok = await cameras_mod._get_admin_camera_token()
     if not tok:
-        return []
+        return None
     try:
         async with httpx.AsyncClient(timeout=15) as client:
             resp = await client.get(f"{cameras_mod.CAMERA_BACKEND_URL}/api/cameras",
@@ -61,19 +83,36 @@ async def _fetch_camera_list() -> list:
                                     params={"limit": 1000})
         if resp.status_code != 200:
             logger.warning("scope: 取相機清單回 %s", resp.status_code)
-            return []
+            return None
         return resp.json().get("cameras", []) or []
     except Exception as e:  # noqa: BLE001
         logger.warning("scope: 取相機清單失敗：%s", e)
-        return []
+        return None
+
+
+def _get_lock() -> asyncio.Lock:
+    global _refresh_lock, _refresh_lock_loop
+    loop = asyncio.get_running_loop()
+    if _refresh_lock is None or _refresh_lock_loop is not loop:
+        _refresh_lock, _refresh_lock_loop = asyncio.Lock(), loop
+    return _refresh_lock
 
 
 async def _refresh_serial_cache() -> None:
     cams = await _fetch_camera_list()
-    if not cams:
+    _serial_cache["tried"] = time.time()
+    if not cams:                              # 失敗或空清單：不覆蓋既有快取
         return
-    _serial_cache["map"] = {str(c["device_serial_id"]).strip(): int(c["id"])
-                            for c in cams if c.get("device_serial_id") and c.get("id") is not None}
+    new_map: dict = {}
+    for c in cams:
+        if not c.get("device_serial_id") or c.get("id") is None:
+            continue
+        s, cid = str(c["device_serial_id"]).strip(), int(c["id"])
+        if s in new_map and new_map[s] != cid:
+            logger.warning("scope: 序號 %s 對到多台相機（%s、%s），取先出現者", s, new_map[s], cid)
+            continue
+        new_map[s] = cid
+    _serial_cache["map"] = new_map
     _serial_cache["at"] = time.time()
 
 
@@ -89,9 +128,20 @@ def serial_to_camera_id(db: Session, serial: str) -> Optional[int]:
     return sub.camera_id if sub else None
 
 
+def _needs_refresh(db: Session, serial: str) -> bool:
+    now = time.time()
+    if now - _serial_cache["tried"] < SERIAL_MISS_RETRY:      # 剛抓過（含失敗）：退避
+        return False
+    if now - _serial_cache["at"] > SERIAL_CACHE_TTL:
+        return True
+    return serial_to_camera_id(db, serial) is None
+
+
 async def resolve_serial(db: Session, serial: str) -> Optional[int]:
-    """序號 → camera_id；快取過期、或查不到且距上次抓取超過 30 秒時，重抓一次相機清單。"""
-    age = time.time() - _serial_cache["at"]
-    if age > SERIAL_CACHE_TTL or (serial_to_camera_id(db, serial) is None and age > SERIAL_MISS_RETRY):
-        await _refresh_serial_cache()
+    """序號 → camera_id；快取過期、或查不到時重抓相機清單。
+    同時多個請求只抓一次（進鎖後再檢查）；任何一次嘗試後 30 秒內不再重抓，失敗也一樣。"""
+    if _needs_refresh(db, serial):
+        async with _get_lock():
+            if _needs_refresh(db, serial):
+                await _refresh_serial_cache()
     return serial_to_camera_id(db, serial)

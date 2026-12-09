@@ -135,6 +135,13 @@ def nas(s, monkeypatch):
     monkeypatch.setattr(cameras_mod.httpx, "AsyncClient", _NoNetwork)
     _cams(monkeypatch, [{"id": CAM, "device_serial_id": "SER7"}])
     ps.set_engine_mode(s, "new")
+    s.gate_calls = []
+    real = cameras_mod.perm_gate
+
+    def spy(db, user, action, camera_id=None, **kw):
+        s.gate_calls.append((action, camera_id))
+        return real(db, user, action, camera_id, **kw)
+    monkeypatch.setattr(cameras_mod, "perm_gate", spy)
     return s
 
 
@@ -168,6 +175,7 @@ def test_new_nas_image_thumbnail_allowed_for_stream_only(nas):
     u = add_user(nas, 1); grant_guest(nas, CAM, u.id, "stream_only"); nas.commit()
     with pytest.raises(httpx.ConnectError):      # 過了閘門才會打 Camera Backend
         _call(nas, u, path="/homes/firmness/SER7/a.jpg", thumbnail="1")
+    assert nas.gate_calls == [("view", CAM)]
 
 
 def test_new_nas_image_original_allowed_for_photos_stream(nas):
@@ -175,6 +183,98 @@ def test_new_nas_image_original_allowed_for_photos_stream(nas):
     u = add_user(nas, 1); grant_guest(nas, CAM, u.id, "photos_stream"); nas.commit()
     with pytest.raises(httpx.ConnectError):
         _call(nas, u, path="/homes/firmness/SER7/a.jpg")
+    assert nas.gate_calls == [("download", CAM)]
+
+
+def test_new_nas_image_locked_camera_403(nas):
+    from services.billing_v2 import invalidate_lock_cache
+    u = add_user(nas, 1); grant_guest(nas, CAM, u.id, "photos_stream")
+    nas.add(BillingSubscriptionV2(
+        camera_id=CAM, camera_serial="SER7", customer_id=1, plan_id=1, plan_name="p",
+        term="annual", cycle="annual", price=1, status="suspended",
+        start_date=date(2026, 1, 1), anchor_day=1, term_start=date(2026, 1, 1)))
+    nas.commit(); invalidate_lock_cache()
+    try:
+        with pytest.raises(HTTPException) as e:
+            _call(nas, u, path="/homes/firmness/SER7/a.jpg")
+    finally:
+        invalidate_lock_cache()
+    assert e.value.status_code == 403 and e.value.detail["code"] == "CAMERA_LOCKED"
+
+
+@pytest.mark.parametrize("path", [
+    "/homes/firmness/SER7/../OTHER/a.jpg",           # .. 段
+    "/homes/firmness/SER7/./a.jpg",
+    "/x/homes/firmness/SER7/a.jpg",                  # 前綴不在開頭
+    "/homes/firmness/SER7/%2e%2e/OTHER/a.jpg",       # 編碼的 ..
+    "/homes/firmness/SER7/%252e%252e/OTHER/a.jpg",   # 雙重編碼
+    "/homes/firmness/SER7/%2e%2E%2fOTHER/a.jpg",     # 編碼的 ../
+    "/homes/firmness/SER7/..%5cOTHER/a.jpg",         # 反斜線
+    "/homes/firmness/SER%37/a.jpg",                  # 序號段含編碼
+    "/homes/firmness/SER7\..\a.jpg",
+])
+def test_serial_from_path_rejects_traversal(path):
+    assert scope.serial_from_path(path) is None
+
+
+def test_serial_from_path_accepts_encoded_filename():
+    assert scope.serial_from_path("/homes/firmness/SER7/2026-01-01/a%20b.jpg") == "SER7"
+
+
+def test_new_nas_image_traversal_404(nas):
+    u = add_user(nas, 1); grant_guest(nas, CAM, u.id, "photos_stream"); nas.commit()
+    with pytest.raises(HTTPException) as e:
+        _call(nas, u, path="/homes/firmness/SER7/../OTHER/a.jpg")
+    assert e.value.status_code == 404 and e.value.detail == "相機不存在"
+    assert nas.gate_calls == []
+
+
+# ── 快取：單飛、退避、不被空清單覆蓋 ────────────────────────────
+
+def test_concurrent_resolve_fetches_once(s, monkeypatch):
+    calls = []
+
+    async def slow():
+        calls.append(1)
+        await asyncio.sleep(0.05)
+        return [{"id": 21, "device_serial_id": "SERX"}]
+    monkeypatch.setattr(scope, "_fetch_camera_list", slow)
+
+    async def go():
+        return await asyncio.gather(*[scope.resolve_serial(s, "SERX") for _ in range(8)])
+    assert asyncio.run(go()) == [21] * 8
+    assert len(calls) == 1
+
+
+def test_failure_backs_off(s, monkeypatch):
+    calls = []
+
+    async def fail():
+        calls.append(1)
+        return None
+    monkeypatch.setattr(scope, "_fetch_camera_list", fail)
+    for _ in range(3):
+        assert asyncio.run(scope.resolve_serial(s, "SERX")) is None
+    assert len(calls) == 1                         # 退避期間不重抓
+    scope._serial_cache["tried"] -= scope.SERIAL_MISS_RETRY + 1
+    asyncio.run(scope.resolve_serial(s, "SERX"))
+    assert len(calls) == 2
+
+
+def test_empty_list_keeps_existing_cache(s, monkeypatch):
+    _cams(monkeypatch, [{"id": 21, "device_serial_id": "SERX"}])
+    assert asyncio.run(scope.resolve_serial(s, "SERX")) == 21
+    _cams(monkeypatch, [])
+    scope._serial_cache["tried"] -= scope.SERIAL_MISS_RETRY + 1
+    scope._serial_cache["at"] -= scope.SERIAL_CACHE_TTL + 1     # 過期，會嘗試重抓
+    assert asyncio.run(scope.resolve_serial(s, "SERX")) == 21   # 空清單沒蓋掉舊快取
+
+
+def test_duplicate_serial_warns(s, monkeypatch, caplog):
+    _cams(monkeypatch, [{"id": 1, "device_serial_id": "D"}, {"id": 2, "device_serial_id": "D"}])
+    with caplog.at_level("WARNING"):
+        assert asyncio.run(scope.resolve_serial(s, "D")) == 1
+    assert "D" in caplog.text and "多台相機" in caplog.text
 
 
 # ── 任務範圍（new 模式）──────────────────────────────────────

@@ -45,6 +45,8 @@ def _shared_camera_ids(current_user: User, db: Session) -> list[int]:
     if perm_settings.get_engine_mode() == "new":
         # new 模式：可見相機裡、新規則允許下載的（鎖機、職務一併計入）
         ids = allowed_camera_ids(db, current_user)
+        # 注意：admin 組織成員（非 symotus_admin 角色）要「全看」依賴 Task 6 的 role_keys 才完整；
+        # 在那之前平台身分在這裡回空清單，全域可見性仍由 _can_view_all 決定。
         if ids is None:   # 平台不限範圍：列出有任務的相機即可，這裡沿用「全部可看」由 _can_view_all 處理
             return []
         return [c for c in ids if perm_can(db, current_user, "download", c).allowed]
