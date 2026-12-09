@@ -151,9 +151,9 @@ def test_exception_in_sync_does_not_stop_future_runs(timed, caplog):
     with caplog.at_level("ERROR", logger="permissions.autosync"):
         u = add_user(timed["s"], 1)
         add_access(timed["s"], 7, u, 99)
-        autosync.wait_idle_for_tests(2)
+        assert autosync.wait_idle_for_tests(2) is True
         add_access(timed["s"], 8, u, 99)
-        autosync.wait_idle_for_tests(2)
+        assert autosync.wait_idle_for_tests(2) is True
     assert len(calls) == 2
     assert "permission autosync 失敗" in caplog.text
 
@@ -220,3 +220,69 @@ def test_savepoint_rollback_keeps_outer_flag(env):
     s.commit()
     autosync.flush_pending_for_tests()
     assert len(env["calls"]) == 1
+
+
+# ---- 撞 advisory lock：指數退避、不產生衝突警告；Timer 啟動失敗不外丟 ----
+
+class _FakeTimer:
+    """不真的啟動執行緒，只記下延遲，讓測試手動觸發。"""
+    made = []
+
+    def __init__(self, interval, fn):
+        self.interval, self.fn, self.args, self.daemon = interval, fn, (), False
+        _FakeTimer.made.append(self)
+
+    def start(self):
+        pass
+
+    def cancel(self):
+        pass
+
+
+def test_lock_contention_backs_off_exponentially_with_cap(env, monkeypatch):
+    _FakeTimer.made = []
+    monkeypatch.setattr(autosync.threading, "Timer", _FakeTimer)
+    results = iter([True] * 7 + [False, True])   # 連撞 7 次 → 成功 → 再撞一次
+    monkeypatch.setattr(autosync, "_run_sync", lambda: next(results))
+    fire = lambda: (lambda t: t.fn(*t.args))(_FakeTimer.made[-1])
+    autosync._schedule()
+    for _ in range(8):
+        fire()                      # 7 次撞鎖後第 8 次成功，不再排程
+    assert autosync._timer is None
+    autosync._schedule()            # 成功後的新 commit：延遲歸回 1 秒
+    fire()                          # 又撞鎖：從 2 秒重新退避
+    delays = [t.interval for t in _FakeTimer.made]
+    assert delays == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0, 30.0, 1.0, 2.0]
+    autosync.uninstall_for_tests(); autosync.install()
+
+
+def test_lock_skip_logs_no_conflict_warning(env, monkeypatch, caplog):
+    ps.set_engine_mode(env["s"], "shadow")
+    monkeypatch.setattr(sync_mod, "_try_sync_lock", lambda db: False)
+    with caplog.at_level("DEBUG", logger="permissions.sync"):
+        report = sync_mod.sync_once()
+    assert [c.kind for c in report.conflicts] == ["sync_in_progress"]
+    assert [r for r in caplog.records if r.name == "permissions.sync" and r.levelno >= 20] == []
+
+
+def test_run_sync_reports_lock_skip_as_retry(env, monkeypatch):
+    monkeypatch.undo()
+    factory = make_factory()
+    monkeypatch.setattr(ps, "session_factory", factory)
+    monkeypatch.setattr(sync_mod, "sync_session_factory", factory)
+    s = factory(); ps.set_engine_mode(s, "shadow"); s.close()
+    monkeypatch.setattr(sync_mod, "_try_sync_lock", lambda db: False)
+    assert autosync._run_sync() is True
+
+
+def test_timer_start_failure_does_not_raise_into_commit(env, monkeypatch, caplog):
+    class Broken(_FakeTimer):
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(autosync.threading, "Timer", Broken)
+    ps.set_engine_mode(env["s"], "shadow")
+    with caplog.at_level("ERROR", logger="permissions.autosync"):
+        add_access(env["s"], 7, add_user(env["s"], 1), 99)   # commit 不可因此丟例外
+    assert "permission autosync 排程失敗" in caplog.text
+    assert autosync._timer is None and autosync.wait_idle_for_tests(0) is True

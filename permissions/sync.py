@@ -96,6 +96,9 @@ def reconcile(db: Session, *, dry_run: bool = False,
     except Exception:
         db.rollback()
         raise
+    if _skipped_by_lock(report):
+        logger.debug("權限同步略過：另一個同步正在執行")
+        return report
     logger.info(
         "權限同步完成（dry_run=%s）：組織 +%d、成員 %d、歸屬 %d、客戶 +%d、授權 +%d/~%d/-%d、訪客 +%d/~%d/-%d、連結標記 %d、衝突 %d",
         dry_run, report.orgs_created, report.members_set, report.ownership_changed, report.customers_added,
@@ -103,6 +106,11 @@ def reconcile(db: Session, *, dry_run: bool = False,
         report.guests_added, report.guests_updated, report.guests_revoked,
         report.invitations_tagged, len(report.conflicts))
     return report
+
+
+def _skipped_by_lock(report: SyncReport) -> bool:
+    """這次是否因為另一個同步持有 advisory lock 而整個略過（不是真的衝突）。"""
+    return any(c.kind == "sync_in_progress" for c in report.conflicts)
 
 
 def _try_sync_lock(db: Session) -> bool:
@@ -346,7 +354,7 @@ def sync_once() -> Optional[SyncReport]:
     with sync_session_factory() as db:
         db.info["perm_sync"] = True  # 標記為同步自己的 session，autosync 不會因它的 commit 再觸發
         report = reconcile(db)
-    if report.conflicts:
+    if report.conflicts and not _skipped_by_lock(report):
         logger.warning("permission sync：%d 筆衝突待人工處理", len(report.conflicts))
     return report
 

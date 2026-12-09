@@ -21,6 +21,7 @@ from models import CameraAccess
 
 logger = logging.getLogger(__name__)
 DEBOUNCE_SECONDS = 1.0
+MAX_BACKOFF_SECONDS = 30.0   # 撞 advisory lock 時指數退避的上限
 _FLAG = "perm_access_dirty"
 _SYNC_MARK = "perm_sync"
 
@@ -28,6 +29,7 @@ _lock = threading.Lock()
 _timer = None          # 排隊中的計時器（尚未開始執行）
 _running = False       # 有同步正在執行
 _rerun = False         # 執行中又被觸發，結束後要再排一次
+_backoff = None        # 連續撞鎖時下一次的延遲；None＝未撞鎖（用 DEBOUNCE_SECONDS）
 _idle = threading.Event()  # 沒有排隊也沒有執行中時為 set（測試等待用）
 _idle.set()
 _installed = False
@@ -86,22 +88,34 @@ def _run_once() -> bool:
         return False
 
 
-def _start_timer_locked():
+def _start_timer_locked(delay=None):
+    """排一個計時器；啟動失敗（例如執行緒開不出來）只記 log，不丟回 after_commit。"""
     global _timer
-    t = threading.Timer(DEBOUNCE_SECONDS, _fire)
-    t.args = (t,)
-    t.daemon = True
-    _timer = t
-    _idle.clear()
-    t.start()
+    try:
+        t = threading.Timer(DEBOUNCE_SECONDS if delay is None else delay, _fire)
+        t.args = (t,)
+        t.daemon = True
+        _timer = t
+        _idle.clear()
+        t.start()
+    except Exception:
+        _timer = None
+        if not _running:
+            _idle.set()
+        logger.exception("permission autosync 排程失敗（每小時同步會補上）")
 
 
 def _finish_locked(retry: bool):
-    global _running, _rerun
+    """retry＝這次撞到 advisory lock：指數退避 1→2→4…秒，上限 MAX_BACKOFF_SECONDS；成功一次就歸回。"""
+    global _running, _rerun, _backoff
     _running = False
+    if retry:
+        _backoff = min((_backoff or DEBOUNCE_SECONDS) * 2, MAX_BACKOFF_SECONDS)
+    else:
+        _backoff = None
     if _rerun or retry:
         _rerun = False
-        _start_timer_locked()
+        _start_timer_locked(_backoff)
     elif _timer is None:
         _idle.set()
 
@@ -168,7 +182,7 @@ def install():
 
 def uninstall_for_tests():
     """測試用：移除事件並重設狀態，不讓監聽器影響其他測試。"""
-    global _installed, _timer, _running, _rerun
+    global _installed, _timer, _running, _rerun, _backoff
     if _installed:
         event.remove(Session, "after_flush", _after_flush)
         event.remove(Session, "do_orm_execute", _do_orm_execute)
@@ -178,5 +192,5 @@ def uninstall_for_tests():
     with _lock:
         if _timer is not None:
             _timer.cancel()
-        _timer, _running, _rerun = None, False, False
+        _timer, _running, _rerun, _backoff = None, False, False, None
         _idle.set()
