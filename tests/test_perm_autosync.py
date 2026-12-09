@@ -38,7 +38,46 @@ def test_commit_touching_access_triggers(env, mode, expected):
 
 def test_unrelated_commit_does_not_trigger(env):
     ps.set_engine_mode(env["s"], "shadow")
+    env["s"].commit()
+    autosync.flush_pending_for_tests()
+    assert env["calls"] == []
+
+
+def test_new_user_insert_triggers(env):
+    ps.set_engine_mode(env["s"], "shadow")
     add_user(env["s"], 1)
+    autosync.flush_pending_for_tests()
+    assert len(env["calls"]) == 1
+
+
+@pytest.mark.parametrize("col,val", [("role", "reseller"), ("is_active", False), ("reseller_id", 5)])
+def test_user_org_column_change_triggers(env, col, val):
+    ps.set_engine_mode(env["s"], "shadow")
+    u = add_user(env["s"], 1)
+    autosync.flush_pending_for_tests(); env["calls"].clear()
+    setattr(u, col, val)
+    env["s"].commit()
+    autosync.flush_pending_for_tests()
+    assert len(env["calls"]) == 1
+
+
+def test_user_unrelated_column_change_does_not_trigger(env):
+    ps.set_engine_mode(env["s"], "shadow")
+    u = add_user(env["s"], 1)
+    autosync.flush_pending_for_tests(); env["calls"].clear()
+    u.username = "renamed"
+    env["s"].commit()
+    autosync.flush_pending_for_tests()
+    assert env["calls"] == []
+
+
+def test_sync_session_user_write_ignored(env):
+    ps.set_engine_mode(env["s"], "shadow")
+    u = add_user(env["s"], 1)
+    autosync.flush_pending_for_tests(); env["calls"].clear()
+    env["s"].info["perm_sync"] = True
+    u.role = "reseller"
+    add_user(env["s"], 2)
     autosync.flush_pending_for_tests()
     assert env["calls"] == []
 
@@ -75,6 +114,7 @@ def test_many_commits_debounced_to_one(env):
 def test_rollback_does_not_trigger(env):
     ps.set_engine_mode(env["s"], "shadow")
     u = add_user(env["s"], 1)
+    autosync.flush_pending_for_tests(); env["calls"].clear()
     env["s"].add(CameraAccess(camera_id=7, user_id=u.id, granted_by=99, permission_level="full"))
     env["s"].flush(); env["s"].rollback()
     autosync.flush_pending_for_tests()
@@ -85,6 +125,7 @@ def test_sync_session_commit_ignored(env):
     """同步自己的 session（info["perm_sync"]）動到 camera_access 也不觸發，避免迴圈。"""
     ps.set_engine_mode(env["s"], "shadow")
     u = add_user(env["s"], 1)
+    autosync.flush_pending_for_tests(); env["calls"].clear()
     env["s"].info["perm_sync"] = True
     add_access(env["s"], 7, u, 99)
     autosync.flush_pending_for_tests()

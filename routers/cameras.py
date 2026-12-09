@@ -1260,7 +1260,9 @@ async def _nas_image_new(request: Request, current_user: User, db: Session):
     if cam_id is None:
         raise HTTPException(404, "相機不存在")
     is_thumb = str(request.query_params.get("thumbnail", "")).lower() in ("1", "true", "yes")
-    with perm_gate(db, current_user, "view" if is_thumb else "download", cam_id, path="GET /cameras/nas/image"):
+    with perm_gate(db, current_user, "view" if is_thumb else "download", cam_id, path="GET /cameras/nas/image") as g:
+        if g.legacy:   # 呼叫端讀到 new 後模式又退回 shadow：此函式沒有舊檢查，不可用平台 token
+            raise HTTPException(404, "相機不存在")
         cam_token = await platform_camera_token(db)   # 此函式只在 new 模式進來，閘門通過後一律平台 token
     from fastapi.responses import StreamingResponse
     async with httpx.AsyncClient(timeout=30) as client:

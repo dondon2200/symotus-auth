@@ -1,6 +1,6 @@
 """S6 雙寫：動到 camera_access 的交易 commit 後，背景跑一次既有同步（規格 §6）。
 
-- session 事件記下「這次交易動到 camera_access」（含 ORM 物件與 bulk delete／update）。
+- session 事件記下「這次交易動到 camera_access，或新增 User／改 User 的 role、is_active、reseller_id」（含 ORM 物件與 bulk delete／update）。
 - commit 後排程；DEBOUNCE_SECONDS 內多次觸發只跑一次。交易沒 commit 就結束（rollback）會清掉標記。
 - 同步自己的 session（info["perm_sync"]）不觸發，避免迴圈。
 - legacy 模式不排程（只在交易真的動到 camera_access 時讀一次有快取的模式）；shadow／new 都跑。
@@ -17,7 +17,9 @@ from sqlalchemy import event
 from sqlalchemy.orm import Session
 
 import permissions.settings as perm_settings
-from models import CameraAccess
+from sqlalchemy import inspect as sa_inspect
+
+from models import CameraAccess, User
 
 logger = logging.getLogger(__name__)
 DEBOUNCE_SECONDS = 1.0
@@ -39,11 +41,27 @@ def _touches_access(objs) -> bool:
     return any(isinstance(o, CameraAccess) for o in objs)
 
 
+# User 這些欄位變動會影響 users.org_id 的歸屬，要觸發同步；其他欄位（如 last_login）不觸發
+_USER_ORG_COLS = ("role", "is_active", "reseller_id")
+
+
+def _touches_user_org(session) -> bool:
+    """新增 User，或既有 User 的 role／is_active／reseller_id 有變更。"""
+    if any(isinstance(o, User) for o in session.new):
+        return True
+    for o in session.dirty:
+        if isinstance(o, User):
+            attrs = sa_inspect(o).attrs
+            if any(attrs[c].history.has_changes() for c in _USER_ORG_COLS):
+                return True
+    return False
+
+
 def _after_flush(session, flush_context):
     # after_flush 時 new／dirty／deleted 仍是 flush 前的內容
     if session.info.get(_SYNC_MARK):
         return
-    if _touches_access(session.new) or _touches_access(session.dirty) or _touches_access(session.deleted):
+    if _touches_access(session.new) or _touches_access(session.dirty) or _touches_access(session.deleted)             or _touches_user_org(session):
         session.info[_FLAG] = True
 
 

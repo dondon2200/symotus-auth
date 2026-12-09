@@ -357,3 +357,17 @@ def test_backend_token_legacy_uses_legacy(s):
     async def legacy():
         return "old"
     assert asyncio.run(backend_token(s, add_user(s, 1), legacy, use_platform=False)) == "old"
+
+
+def test_new_nas_image_mode_flips_to_shadow_midway_404(nas, monkeypatch):
+    """nas_image 讀到 new 之後、perm_gate 再讀時退回 shadow：不可用平台 token 轉發，回 404。"""
+    u = add_user(nas, 1); grant_guest(nas, CAM, u.id, "stream_only"); nas.commit()
+    modes = iter(["new", "shadow"])
+    monkeypatch.setattr(ps, "get_engine_mode", lambda: next(modes, "shadow"))
+
+    async def boom(*a, **k):
+        raise AssertionError("不應取得平台 token")
+    monkeypatch.setattr(cameras_mod, "platform_camera_token", boom)
+    with pytest.raises(HTTPException) as e:
+        _call(nas, u, path="/homes/firmness/SER7/a.jpg")
+    assert e.value.status_code == 404 and e.value.detail == "相機不存在"
