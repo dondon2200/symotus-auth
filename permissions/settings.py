@@ -1,7 +1,7 @@
 """組織制權限的模式開關（規格 §6；實作調整 1、2）。
 
 存在 permission_settings 表，改了 30 秒內生效，不必重新部署；環境變數 PERMISSION_ENGINE 只是預設值。
-本子專案只開放 legacy／shadow，new 在子專案 3 開放。
+模式：legacy／shadow／new（new 由子專案 3 開放）。
 
 讀取用獨立 session（session_factory），不碰請求本身的 session：
 請求的交易若因這裡的查詢失敗而進入 aborted 狀態，會連帶弄壞那個請求。
@@ -15,7 +15,7 @@ from config import settings
 from models import PermissionSetting
 
 ENGINE_KEY = "engine_mode"
-ENGINE_MODES = ("legacy", "shadow")
+ENGINE_MODES = ("legacy", "shadow", "new")
 CACHE_TTL = 30
 
 _dedicated = None
@@ -70,7 +70,7 @@ def get_engine_mode() -> str:
 
 def set_engine_mode(db: Session, mode: str, by=None) -> None:
     if mode not in ENGINE_MODES:
-        raise ValueError(f"模式只能是 {'／'.join(ENGINE_MODES)}（new 在子專案 3 開放）")
+        raise ValueError(f"模式只能是 {'／'.join(ENGINE_MODES)}")
     row = db.get(PermissionSetting, ENGINE_KEY)
     if row is None:
         db.add(PermissionSetting(key=ENGINE_KEY, value=mode, updated_by=by))

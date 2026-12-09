@@ -45,7 +45,7 @@ def test_get_and_set_engine(env):
     assert c.get("/admin/permissions/engine", headers=h).json()["mode"] == "legacy"
     assert c.put("/admin/permissions/engine", json={"mode": "shadow"}, headers=h).status_code == 200
     assert c.get("/admin/permissions/engine", headers=h).json()["mode"] == "shadow"
-    r = c.put("/admin/permissions/engine", json={"mode": "new"}, headers=h)
+    r = c.put("/admin/permissions/engine", json={"mode": "bogus"}, headers=h)
     assert r.status_code == 400
 
 

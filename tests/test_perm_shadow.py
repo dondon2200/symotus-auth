@@ -43,9 +43,9 @@ def test_default_mode_is_legacy(env):
     assert ps.get_engine_mode() == "legacy"
 
 
-def test_set_mode_rejects_new(env):
+def test_set_mode_rejects_unknown(env):
     with pytest.raises(ValueError):
-        ps.set_engine_mode(env["s"], "new")
+        ps.set_engine_mode(env["s"], "bogus")
 
 
 def test_legacy_mode_records_nothing(env):
@@ -104,7 +104,7 @@ def test_new_rule_exception_recorded_as_error(env, monkeypatch):
     import permissions.shadow as sh
     def boom(*a, **k):
         raise RuntimeError("壞掉了")
-    monkeypatch.setattr(sh, "can", boom)
+    monkeypatch.setattr("permissions.decide.can", boom)
     _shadow(env["s"])
     with shadow_gate(env["owner"], "view", CAM):
         pass                          # 請求本身不受影響
@@ -215,7 +215,7 @@ def test_db_error_in_rule_not_recorded_as_error(env, monkeypatch):
 
     def boom(*a, **k):
         raise sa_exc.OperationalError("select", {}, Exception("連線斷了"))
-    monkeypatch.setattr(sh, "can", boom)
+    monkeypatch.setattr("permissions.decide.can", boom)
     _shadow(env["s"])
     compare(env["owner"].id, "view", CAM, True, now=1.0)
     assert _diffs(env["s"]) == []
@@ -227,7 +227,7 @@ def test_programming_error_in_rule_recorded_as_error(env, monkeypatch):
 
     def boom(*a, **k):
         raise sa_exc.ProgrammingError("select", {}, Exception("column org_id does not exist"))
-    monkeypatch.setattr(sh, "can", boom)
+    monkeypatch.setattr("permissions.decide.can", boom)
     _shadow(env["s"])
     compare(env["owner"].id, "view", CAM, True, now=1.0)
     rows = _diffs(env["s"])

@@ -18,7 +18,7 @@ from sqlalchemy.exc import InterfaceError, OperationalError, TimeoutError as SAT
 
 import permissions.settings as perm_settings
 from models import PermissionDiff, User
-from permissions.engine import ORG_LEVEL_ACTIONS, can, can_org
+from permissions.decide import decide
 
 logger = logging.getLogger(__name__)
 
@@ -40,11 +40,7 @@ def reset_throttle() -> None:
 
 
 def _evaluate(session, user_id: int, action: str, camera_id: Optional[int], target_org_id: Optional[int]):
-    user = session.get(User, user_id)
-    if camera_id is None or action in ORG_LEVEL_ACTIONS:
-        # 組織動作（grant 同時要相機與目標組織）一律走 can_org
-        return can_org(session, user, action, target_org_id=target_org_id, camera_id=camera_id)
-    return can(session, user, action, camera_id)
+    return decide(session, session.get(User, user_id), action, camera_id, target_org_id)
 
 
 def compare(user_id: int, action: str, camera_id: Optional[int], legacy_allowed: bool, *,
