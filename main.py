@@ -402,10 +402,13 @@ async def startup():
             from services.job_notifier import start_job_sync_loop
             global _JOB_SYNC_TASK
             _JOB_SYNC_TASK = asyncio.create_task(start_job_sync_loop())
-            # 組織制權限：影子模式期間每小時從舊表同步（legacy 模式下迴圈空轉）
+            # 組織制權限：shadow／new 模式每小時從舊表同步（legacy 模式下迴圈空轉）
             from permissions.sync import start_permission_sync_loop
             global _PERMISSION_SYNC_TASK
             _PERMISSION_SYNC_TASK = asyncio.create_task(start_permission_sync_loop())
+            # 組織制權限雙寫（S6）：動到 camera_access 的 commit 後背景同步新表
+            from permissions.autosync import install as install_permission_autosync
+            install_permission_autosync()
             break
         except Exception as e:
             logger.warning(f"DB not ready: {e}")

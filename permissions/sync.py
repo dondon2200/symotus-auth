@@ -1,7 +1,8 @@
 """從舊資料（users／camera_access／camera_invitations）同步到組織制的表（規格 §5）。
 
-可重複執行：第一次是搬遷，之後在影子模式期間每小時跑一次，讓新表跟上新帳號、新配對、
-新增或撤銷的授權。子專案 3 切到 new 模式、改由新表當權威之後，這個同步要停用。
+可重複執行：第一次是搬遷，之後在 shadow／new 模式期間每小時跑一次，讓新表跟上新帳號、新配對、
+新增或撤銷的授權；camera_access 有變動的 commit 也會經 permissions.autosync 在背景觸發（子專案 3，S6）。
+子專案 4 清理舊表、新表成為唯一寫入來源之後，這個同步才停用。
 
 判斷不出來的情況不自動決定，列進 conflicts，由人工用 overrides 指定歸屬。
 """
@@ -334,11 +335,16 @@ sync_session_factory = SessionLocal
 
 
 def sync_once() -> Optional[SyncReport]:
-    """影子模式才同步（實作調整 4）；legacy 模式等人工跑過搬遷腳本、確認報表後才開始。"""
+    """shadow／new 模式才同步（實作調整 4；子專案 3 S6：new 模式持續同步，直到子專案 4 清理舊表）。
+
+    legacy 模式等人工跑過搬遷腳本、確認報表後才開始。
+    除了每小時迴圈與手動 POST，camera_access 有變動的 commit 也會經 permissions.autosync 觸發。
+    """
     from permissions import settings as perm_settings
-    if perm_settings.get_engine_mode() != "shadow":
+    if perm_settings.get_engine_mode() not in ("shadow", "new"):
         return None
     with sync_session_factory() as db:
+        db.info["perm_sync"] = True  # 標記為同步自己的 session，autosync 不會因它的 commit 再觸發
         report = reconcile(db)
     if report.conflicts:
         logger.warning("permission sync：%d 筆衝突待人工處理", len(report.conflicts))
