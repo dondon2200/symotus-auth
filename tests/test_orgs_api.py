@@ -7,7 +7,7 @@ import permissions.settings as ps
 import permissions.sync
 from auth import create_access_token
 from database import get_db
-from models import Organization, OrgJobRole, ResellerCustomer, User
+from models import CameraGrant, CameraOwnership, Organization, OrgJobRole, ResellerCustomer, User
 from permissions import org_roles
 from permissions.catalog import invalidate_role_actions_cache, seed_job_role_permissions
 from permissions.writes import add_reseller_customer, create_org
@@ -405,3 +405,40 @@ def test_org_invite_rejects_bad_expiry_and_escalation(env):
     r = c.post(f"/orgs/{plat.id}/invites", json={"job_role_id": _role_id(env, plat, "系統管理員")},
                headers=h(env["rmgr"]))
     assert r.status_code == 403
+
+
+def test_ownership_assign_and_back_to_platform(env):
+    c, h, s = env["c"], env["hdr"], env["s"]
+    assert c.put("/camera-ownership/72", json={"reseller_org_id": env["rs"].id}, headers=h(env["rmgr"])).status_code == 403
+    r = c.put("/camera-ownership/72", json={"reseller_org_id": env["rs"].id}, headers=h(env["admin"]))
+    assert r.status_code == 200
+    row = s.get(CameraOwnership, 72)
+    assert (row.reseller_org_id, row.source) == (env["rs"].id, "manual")
+    c.put("/camera-ownership/72", json={"reseller_org_id": None}, headers=h(env["admin"]))
+    assert s.get(CameraOwnership, 72).reseller_org_id is None
+    bad = c.put("/camera-ownership/72", json={"reseller_org_id": env["eu"].id}, headers=h(env["admin"]))
+    assert bad.status_code == 400
+
+
+def test_reseller_grants_owned_camera_to_customer(env):
+    c, h, s = env["c"], env["hdr"], env["s"]
+    c.put("/camera-ownership/87", json={"reseller_org_id": env["rs"].id}, headers=h(env["admin"]))
+    r = c.post(f"/orgs/{env['eu'].id}/grants", json={"camera_id": 87, "level": "photos_stream"}, headers=h(env["rmgr"]))
+    assert r.status_code == 201
+    g = s.query(CameraGrant).filter_by(camera_id=87, org_id=env["eu"].id, revoked_at=None).one()
+    assert (g.source, g.granted_by_org_id) == ("manual", env["rs"].id)
+    denied = c.post(f"/orgs/{env['other'].id}/grants", json={"camera_id": 87, "level": "full"}, headers=h(env["rmgr"]))
+    assert denied.status_code == 403
+    assert c.delete(f"/orgs/{env['eu'].id}/grants/{g.id}", headers=h(env["rmgr"])).status_code == 200
+    assert s.get(CameraGrant, g.id).revoked_at is not None
+
+
+def test_customer_link_platform_only_and_blocked_by_active_grants(env):
+    c, h = env["c"], env["hdr"]
+    rs, other = env["rs"], env["other"]
+    assert c.post(f"/orgs/{rs.id}/customers/{other.id}", headers=h(env["rmgr"])).status_code == 403
+    assert c.post(f"/orgs/{rs.id}/customers/{other.id}", headers=h(env["admin"])).status_code == 201
+    c.put("/camera-ownership/90", json={"reseller_org_id": rs.id}, headers=h(env["admin"]))
+    c.post(f"/orgs/{other.id}/grants", json={"camera_id": 90, "level": "full"}, headers=h(env["rmgr"]))
+    r = c.delete(f"/orgs/{rs.id}/customers/{other.id}", headers=h(env["admin"]))
+    assert r.status_code == 400 and "撤銷" in r.json()["detail"]

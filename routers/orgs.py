@@ -14,9 +14,9 @@ from database import get_db
 from models import CameraGrant, InviteToken, CameraOwnership, Organization, OrgJobRole, RefreshToken, ResellerCustomer, User
 from permissions import org_roles
 from permissions.catalog import TIER_FORBIDDEN, TIER_LEGACY_ROLE
-from permissions.engine import can_manage, check_user_and_org, member_actions
+from permissions.engine import can_manage, can_org, check_user_and_org, member_actions
 from permissions.writes import InvariantError as WritesInvariant
-from permissions.writes import add_reseller_customer, create_org
+from permissions.writes import add_reseller_customer, create_org, grant_camera, revoke_grant, set_ownership
 
 router = APIRouter(prefix="/orgs", tags=["orgs"])
 cam_router = APIRouter(tags=["orgs"])
@@ -478,3 +478,106 @@ def revoke_org_invite(org_id: int, token: str, db: Session = Depends(get_db),
     log_action(db, user, "org_invite.revoke", "invite_token", inv.id, f"org={org_id}")
     db.commit()
     return {"ok": True}
+
+
+# ── 跨組織授權、客戶關係、相機歸屬（決策 9：API 寫入的授權不被舊表同步覆寫）──
+
+_GRANT_DENY = {
+    "not_owner": "這台相機不是你負責的", "not_customer": "對方不是你的客戶組織",
+    "target_not_end_user": "只能授權給客戶組織", "target_disabled": "客戶組織已停用",
+}
+
+
+class GrantCreate(BaseModel):
+    camera_id: int
+    level: Literal["stream_only", "photos_stream", "full"]
+
+
+@router.post("/{org_id}/grants", status_code=201)
+def create_grant(org_id: int, body: GrantCreate, db: Session = Depends(get_db),
+                 user: User = Depends(get_current_user)):
+    _get_org_or_404(db, org_id)
+    d = can_org(db, user, "grant", target_org_id=org_id, camera_id=body.camera_id)
+    if not d.allowed:
+        raise HTTPException(403, _GRANT_DENY.get(d.reason, _DENY_MSG.get(d.reason, "沒有授權權限")))
+    actor_org, _acts = _actor(db, user)
+    g = _invariant(db, grant_camera, body.camera_id, org_id, actor_org.id, body.level,
+                   created_by=user.id, source="manual")
+    log_action(db, user, "grant.upsert", "camera_grant", g.id,
+               f"camera={body.camera_id} org={org_id} level={body.level}")
+    db.commit()
+    return {"id": g.id, "camera_id": g.camera_id, "org_id": g.org_id, "level": g.level,
+            "granted_by_org_id": g.granted_by_org_id, "source": g.source}
+
+
+@router.delete("/{org_id}/grants/{grant_id}")
+def delete_grant(org_id: int, grant_id: int, db: Session = Depends(get_db),
+                 user: User = Depends(get_current_user)):
+    g = db.get(CameraGrant, grant_id)
+    if g is None or g.org_id != org_id or g.revoked_at is not None:
+        raise HTTPException(404, "授權不存在")
+    actor_org, acts = _actor(db, user)
+    if "grant" not in acts or (actor_org.tier != "admin" and actor_org.id != g.granted_by_org_id):
+        raise HTTPException(403, "只有授權方可以撤銷")
+    g.source = "manual"  # 標記為 API 管理，同步不再補回
+    revoke_grant(db, g, "manual_revoke")
+    log_action(db, user, "grant.revoke", "camera_grant", g.id, f"camera={g.camera_id} org={org_id}")
+    db.commit()
+    return {"ok": True}
+
+
+def _require_platform(db: Session, user: User, action: str) -> None:
+    org, acts = _actor(db, user)
+    if org.tier != "admin" or action not in acts:
+        raise HTTPException(403, "只有平台管理員可以執行")
+
+
+@router.post("/{reseller_org_id}/customers/{end_user_org_id}", status_code=201)
+def add_customer(reseller_org_id: int, end_user_org_id: int, db: Session = Depends(get_db),
+                 user: User = Depends(get_current_user)):
+    _require_platform(db, user, "members")
+    _get_org_or_404(db, reseller_org_id)
+    _get_org_or_404(db, end_user_org_id)
+    created = _invariant(db, add_reseller_customer, reseller_org_id, end_user_org_id, created_by=user.id)
+    log_action(db, user, "customer.add", "organization", end_user_org_id, f"reseller={reseller_org_id}")
+    db.commit()
+    return {"ok": True, "created": created}
+
+
+@router.delete("/{reseller_org_id}/customers/{end_user_org_id}")
+def remove_customer(reseller_org_id: int, end_user_org_id: int, db: Session = Depends(get_db),
+                    user: User = Depends(get_current_user)):
+    _require_platform(db, user, "members")
+    rc = db.query(ResellerCustomer).filter_by(reseller_org_id=reseller_org_id,
+                                              end_user_org_id=end_user_org_id).first()
+    if rc is None:
+        raise HTTPException(404, "客戶關係不存在")
+    if db.query(CameraGrant).filter(CameraGrant.org_id == end_user_org_id,
+                                    CameraGrant.granted_by_org_id == reseller_org_id,
+                                    CameraGrant.revoked_at.is_(None)).first():
+        raise HTTPException(400, "請先撤銷這個二房東授權給該客戶的相機")
+    # 舊欄位 reseller_id 會讓同步把客戶關係補回來，一併清掉
+    reseller_user_ids = [u.id for u in db.query(User).filter(User.org_id == reseller_org_id).all()]
+    for u in db.query(User).filter(User.org_id == end_user_org_id, User.reseller_id.in_(reseller_user_ids)).all():
+        u.reseller_id = None
+    db.delete(rc)
+    log_action(db, user, "customer.remove", "organization", end_user_org_id, f"reseller={reseller_org_id}")
+    db.commit()
+    return {"ok": True}
+
+
+class OwnershipBody(BaseModel):
+    reseller_org_id: Optional[int] = None
+
+
+@cam_router.put("/camera-ownership/{camera_id}")
+def put_ownership(camera_id: int, body: OwnershipBody, db: Session = Depends(get_db),
+                  user: User = Depends(get_current_user)):
+    _require_platform(db, user, "grant")
+    prev = db.get(CameraOwnership, camera_id)
+    prev_org = prev.reseller_org_id if prev else None
+    _invariant(db, set_ownership, camera_id, body.reseller_org_id, source="manual", by=user.id)
+    log_action(db, user, "camera.ownership", "camera", camera_id, f"{prev_org} -> {body.reseller_org_id}")
+    db.commit()
+    return {"camera_id": camera_id, "reseller_org_id": body.reseller_org_id, "source": "manual",
+            "previous_reseller_org_id": prev_org}

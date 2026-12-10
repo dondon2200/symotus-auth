@@ -162,6 +162,7 @@ EXEMPT = {
     ("/reseller/cameras/{camera_id}/access", "GET"): "只列出授權名單，不含相機資料",
     ("/reseller/cameras/{camera_id}/access/{user_id}", "DELETE"): "撤銷授權只會減少存取",
     ("/admin/camera-access/{camera_id}", "GET"): "symotus_admin 專用，本來就不受鎖定限制",
+    ("/camera-ownership/{camera_id}", "PUT"): "平台管理員專用（設定相機負責的二房東），不讀寫相機資料",
 }
 GATE_TOKENS = ("assert_camera_unlocked", "locked_camera_ids", "_get_public_cam")
 

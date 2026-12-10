@@ -96,8 +96,10 @@ def active_grant(db: Session, camera_id: int, org_id: int) -> Optional[CameraGra
 
 
 def grant_camera(db: Session, camera_id: int, org_id: int, granted_by_org_id: int, level: str,
-                 created_by: Optional[int] = None) -> CameraGrant:
-    """跨組織授權；已有有效授權就更新等級與授權來源。"""
+                 created_by: Optional[int] = None, source: str = "sync") -> CameraGrant:
+    """跨組織授權；已有有效授權就更新等級與授權來源。source：sync（舊表同步）｜manual（API）。"""
+    if source not in ("sync", "manual"):
+        raise InvariantError(f"未知的授權來源：{source}")
     if level not in LEVEL_ORDER:
         raise InvariantError(f"未知的授權等級：{level}")
     target = _org(db, org_id)
@@ -116,10 +118,12 @@ def grant_camera(db: Session, camera_id: int, org_id: int, granted_by_org_id: in
     g = active_grant(db, camera_id, org_id)
     if g is not None:
         g.level, g.granted_by_org_id = level, granter.id
+        if source == "manual":  # 同步不把 manual 改回 sync
+            g.source = "manual"
         db.flush()
         return g
     g = CameraGrant(camera_id=camera_id, org_id=org_id, granted_by_org_id=granter.id,
-                    level=level, created_by=created_by)
+                    level=level, created_by=created_by, source=source)
     db.add(g)
     db.flush()
     return g

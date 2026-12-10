@@ -291,9 +291,14 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
         if add_reseller_customer(db, reseller_org, eu_org):
             r.customers_added += 1
 
+    # 子專案 4A：被組織授權 API 動過的（相機, 組織）由 API 全權管理，同步不新增、不更新、不撤銷
+    manual_keys = {(g.camera_id, g.org_id) for g in
+                   db.query(CameraGrant).filter(CameraGrant.source == "manual").all()}
     active = {(g.camera_id, g.org_id): g for g in
               db.query(CameraGrant).filter(CameraGrant.revoked_at.is_(None)).all()}
     for (cam, org_id), (level, granter_org) in sorted(want_grants.items()):
+        if (cam, org_id) in manual_keys:
+            continue
         cur = active.get((cam, org_id))
         if cur is None:
             grant_camera(db, cam, org_id, granter_org, level)
@@ -304,6 +309,8 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
             grant_camera(db, cam, org_id, granter_org, level)
             r.grants_updated += 1
     for key, cur in active.items():
+        if key in manual_keys:
+            continue
         if key not in want_grants and key not in frozen_grants:
             revoke_grant(db, cur, "legacy_removed")
             r.grants_revoked += 1

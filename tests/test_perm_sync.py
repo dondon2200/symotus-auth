@@ -270,3 +270,22 @@ def test_sync_skipped_when_lock_held(s, monkeypatch):
     report = reconcile(s)
     assert [c.kind for c in report.conflicts] == ["sync_in_progress"]
     assert s.query(Organization).count() == 0
+
+
+def test_sync_leaves_manual_grants_alone():
+    from models import CameraGrant
+    from permissions.sync import reconcile
+    from permissions.writes import create_org, get_or_create_admin_org, grant_camera, revoke_grant
+    s = make_factory()()
+    admin_org = get_or_create_admin_org(s)
+    eu = create_org(s, "客戶", "end_user"); s.commit()
+    g = grant_camera(s, 77, eu.id, admin_org.id, "full", source="manual"); s.commit()
+    reconcile(s, dry_run=False)
+    assert s.get(CameraGrant, g.id).revoked_at is None  # 舊表沒有對應列也不撤銷
+    revoke_grant(s, g, "manual_revoke"); s.commit()
+    u = add_user(s, 50, "end_user"); u.org_id = eu.id; u.job_role = "end_user.manager"; s.commit()
+    admin = add_user(s, 51, "symotus_admin")
+    add_access(s, 77, u, admin.id, level="full")
+    reconcile(s, dry_run=False)
+    active = s.query(CameraGrant).filter_by(camera_id=77, org_id=eu.id, revoked_at=None).all()
+    assert active == []  # 手動撤銷過的組合，同步不再補回
