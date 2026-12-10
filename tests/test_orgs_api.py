@@ -759,3 +759,40 @@ def test_revoke_camera_guest_404_and_403(env):
     g = _guest(env, 87, "guest4")
     assert c.delete(f"/camera-overview/87/guests/{g.id}", headers=h(env["rmgr"])).status_code == 403
     assert c.delete("/camera-overview/87/guests/99999", headers=h(env["admin"])).status_code == 404
+
+
+def test_revoke_camera_guest_with_org_keeps_direct_rows(env):
+    from models import CameraAccess
+    s, c, h = env["s"], env["c"], env["hdr"]
+    g = _guest(env, 87, "guest5", with_org=True)
+    a = s.query(CameraAccess).filter_by(camera_id=87, user_id=g.id).one()
+    a.invitation_id = 0  # 直接分享列（屬組織授權），不是訪客來源；訪客授權另外存在
+    s.commit()
+    r = c.delete(f"/camera-overview/87/guests/{g.id}", headers=h(env["admin"]))
+    assert r.status_code == 200 and r.json()["removed_access_rows"] == 0
+    assert s.query(CameraAccess).filter_by(camera_id=87, user_id=g.id).count() == 1
+
+
+@pytest.mark.parametrize("with_org", [False, True])
+def test_revoke_camera_guest_keeps_self_grant_rows(env, with_org):
+    from models import CameraAccess
+    s, c, h = env["s"], env["c"], env["hdr"]
+    g = _guest(env, 87, f"guest6{with_org}", with_org=with_org)
+    a = s.query(CameraAccess).filter_by(camera_id=87, user_id=g.id).one()
+    a.granted_by = g.id  # 自我授權列：同步不當訪客來源，撤銷時不能刪
+    s.commit()
+    r = c.delete(f"/camera-overview/87/guests/{g.id}", headers=h(env["admin"]))
+    assert r.status_code == 200 and r.json()["removed_access_rows"] == 0
+    assert s.query(CameraAccess).filter_by(camera_id=87, user_id=g.id).count() == 1
+
+
+def test_revoke_camera_guest_writes_audit_and_own_403_message(env):
+    from models import AuditLog
+    s, c, h = env["s"], env["c"], env["hdr"]
+    g = _guest(env, 87, "guest7")
+    assert c.delete(f"/camera-overview/87/guests/{g.id}", headers=h(env["rmgr"])).json()["detail"] \
+        == "只有平台成員可以撤銷訪客"
+    assert c.delete(f"/camera-overview/87/guests/{g.id}", headers=h(env["admin"])).status_code == 200
+    row = s.query(AuditLog).filter_by(action="guest.revoke").one()
+    assert (row.actor_id, row.target_type, row.target_id) == (env["admin"].id, "camera", 87)
+    assert f"user={g.id}" in row.detail

@@ -696,10 +696,10 @@ def camera_overview(db: Session = Depends(get_db), user: User = Depends(get_curr
     return {"orgs": orgs, "cameras": [cams[k] for k in sorted(cams)]}
 
 
-def _require_platform_member(db: Session, user: User) -> None:
+def _require_platform_member(db: Session, user: User, msg: str = "只有平台成員可以看相機總覽") -> None:
     org, _acts = _actor(db, user)
     if org.tier != "admin":
-        raise HTTPException(403, "只有平台成員可以看相機總覽")
+        raise HTTPException(403, msg)
 
 
 @cam_router.get("/camera-overview/{camera_id}/guests")
@@ -718,12 +718,14 @@ def camera_guests(camera_id: int, db: Session = Depends(get_db), user: User = De
 def revoke_camera_guest(camera_id: int, user_id: int, db: Session = Depends(get_db),
                         user: User = Depends(get_current_user)):
     """撤銷訪客：刪掉推導出這筆訪客授權的舊表列（否則下一輪同步會補回），再撤銷訪客授權。"""
-    _require_platform_member(db, user)
+    _require_platform_member(db, user, "只有平台成員可以撤銷訪客")
     gg = active_guest_grant(db, camera_id, user_id)
     if gg is None:
         raise HTTPException(404, "這台相機沒有這位訪客")
     guest = db.get(User, user_id)
-    q = db.query(CameraAccess).filter(CameraAccess.camera_id == camera_id, CameraAccess.user_id == user_id)
+    # 自我授權列（granted_by == user_id）同步時不當訪客來源，不能刪
+    q = db.query(CameraAccess).filter(CameraAccess.camera_id == camera_id, CameraAccess.user_id == user_id,
+                                      CameraAccess.granted_by != CameraAccess.user_id)
     if guest is not None and guest.org_id is not None:
         q = q.filter(CameraAccess.invitation_id.isnot(None), CameraAccess.invitation_id != 0)
     removed = 0
