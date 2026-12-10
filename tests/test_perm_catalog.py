@@ -20,14 +20,14 @@ def s():
 
 # 規格 §2.3 的表，逐格照抄；改目錄時這裡一定要跟著改，避免悄悄放寬
 SPEC_TABLE = {
-    "admin.sysadmin":     "view stream download timelapse settings control device link grant members billing engineering",
+    "admin.sysadmin":     "view stream download timelapse settings control device link grant members roles billing engineering",
     "admin.sales":        "view stream download timelapse link grant billing",
     "admin.maintenance":  "view stream download timelapse settings control device engineering",
     "admin.developer":    "view stream download timelapse settings control device engineering",
-    "reseller.manager":   "view stream download timelapse settings control device link grant members billing",
+    "reseller.manager":   "view stream download timelapse settings control device link grant members roles billing",
     "reseller.sales":     "view stream download timelapse link grant billing",
     "reseller.installer": "view stream settings control device",
-    "end_user.manager":   "view stream download timelapse settings control link members billing",
+    "end_user.manager":   "view stream download timelapse settings control link members roles billing",
     "end_user.viewer":    "view stream",
 }
 
@@ -67,3 +67,21 @@ def test_level_actions():
 def test_cap_level():
     assert cap_level("full", "photos_stream") == "photos_stream"
     assert cap_level("stream_only", "photos_stream") == "stream_only"
+
+
+from permissions.catalog import TIER_FORBIDDEN, TIER_LEGACY_ROLE
+
+
+def test_tier_forbidden():
+    assert TIER_FORBIDDEN["admin"] == frozenset()
+    assert TIER_FORBIDDEN["reseller"] == frozenset({"engineering"})
+    assert TIER_FORBIDDEN["end_user"] == frozenset({"engineering", "device", "grant"})
+
+
+def test_templates_respect_tier_forbidden():
+    for key, tier, _label, acts in JOB_ROLES:
+        assert not (acts & TIER_FORBIDDEN[tier]), key
+
+
+def test_tier_legacy_role():
+    assert TIER_LEGACY_ROLE == {"admin": "symotus_admin", "reseller": "reseller", "end_user": "end_user"}
