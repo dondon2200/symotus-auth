@@ -541,3 +541,149 @@ def test_camera_overview(env):
     assert cam["guest_count"] == 0
     assert body["orgs"][str(env["rs"].id)]["name"] == "Customervip"
     assert c.get("/camera-overview", headers=h(env["rmgr"])).status_code == 403
+
+
+# ───────────── 最終審查修補（I2／M1／M2） ─────────────
+
+def _eu_member(env, org, username, role_name="唯讀", who="admin"):
+    r = env["c"].post(f"/orgs/{org.id}/members", headers=env["hdr"](env[who]), json={
+        "username": username, "email": f"{username}@x.com", "password": "Kx7p2Qm9tR",
+        "job_role_id": _role_id(env, org, role_name)})
+    assert r.status_code == 201, r.text
+    return env["s"].query(User).filter_by(username=username).one()
+
+
+def test_transfer_clears_reseller_id_and_sync_adds_no_customer(env):
+    """I2a：客戶組織之間移動 end_user，舊 reseller_id 要清掉，同步不能替 (舊二房東, 新組織) 補客戶關係。"""
+    from permissions.sync import reconcile
+    s, c, h, rs, eu, other = env["s"], env["c"], env["hdr"], env["rs"], env["eu"], env["other"]
+    u = _eu_member(env, eu, "eumover")
+    u.reseller_id = env["rmgr"].id; s.commit()
+    r = c.post(f"/orgs/{other.id}/members/{u.id}/transfer", json={"job_role_id": _role_id(env, other, "管理員")},
+               headers=h(env["admin"]))
+    assert r.status_code == 200, r.text
+    s.expire_all()
+    assert s.get(User, u.id).reseller_id is None
+    reconcile(s)
+    assert s.query(ResellerCustomer).filter_by(reseller_org_id=rs.id, end_user_org_id=other.id).first() is None
+
+
+@pytest.mark.parametrize("side", ["grantee", "granter"])
+def test_transfer_refused_when_account_has_direct_camera_access(env, side):
+    """I2b：帳號還有非連結的 camera_access（被授權或授權別人），搬移會讓同步把授權／歸屬一起帶走 → 400。"""
+    from tests.perm_helpers import add_access
+    s, c, h, rs, eu = env["s"], env["c"], env["hdr"], env["rs"], env["eu"]
+    u = _eu_member(env, rs, "accmover", "業務", who="rmgr")
+    if side == "grantee":
+        add_access(s, 60, u, env["rmgr"].id, "full")
+    else:
+        add_access(s, 61, env["emgr"], u.id, "full")
+    r = c.post(f"/orgs/{eu.id}/members/{u.id}/transfer", json={"job_role_id": _role_id(env, eu, "唯讀")},
+               headers=h(env["admin"]))
+    assert r.status_code == 400 and "分享" in r.json()["detail"]
+    s.expire_all()
+    assert s.get(User, u.id).org_id == rs.id
+
+
+def test_transfer_allowed_with_only_link_camera_access(env):
+    """I2b：只有邀請連結來源的 camera_access 不擋（同步把它當訪客，不跟組織走）。"""
+    from models import CameraInvitation
+    from tests.perm_helpers import add_access
+    s, c, h, rs, eu = env["s"], env["c"], env["hdr"], env["rs"], env["eu"]
+    u = _eu_member(env, rs, "linkmover", "業務", who="rmgr")
+    inv = CameraInvitation(camera_id=62, inviter_id=env["rmgr"].id, token="lnk62", permission_level="stream_only")
+    s.add(inv); s.commit()
+    add_access(s, 62, u, env["rmgr"].id, "stream_only", invitation_id=inv.id)
+    r = c.post(f"/orgs/{eu.id}/members/{u.id}/transfer", json={"job_role_id": _role_id(env, eu, "唯讀")},
+               headers=h(env["admin"]))
+    assert r.status_code == 200, r.text
+
+
+def test_transfer_revokes_refresh_tokens_only_when_tier_changes(env):
+    """I2c：組織層級改變時撤銷 refresh token；同層級之間移動不撤銷。"""
+    from datetime import datetime, timedelta
+    from models import RefreshToken
+    s, c, h, rs, eu = env["s"], env["c"], env["hdr"], env["rs"], env["eu"]
+    rs2 = create_org(s, "SameTier", "reseller"); s.commit()
+    same = _eu_member(env, rs, "sametier", "業務", who="rmgr")
+    cross = _eu_member(env, rs, "crosstier", "業務", who="rmgr")
+    for u in (same, cross):
+        s.add(RefreshToken(user_id=u.id, token=f"rt{u.id}", expires_at=datetime.utcnow() + timedelta(days=1),
+                           revoked=False))
+    s.commit()
+    assert c.post(f"/orgs/{rs2.id}/members/{same.id}/transfer", json={"job_role_id": _role_id(env, rs2, "管理員")},
+                  headers=h(env["admin"])).status_code == 200
+    assert c.post(f"/orgs/{eu.id}/members/{cross.id}/transfer", json={"job_role_id": _role_id(env, eu, "唯讀")},
+                  headers=h(env["admin"])).status_code == 200
+    s.expire_all()
+    assert s.query(RefreshToken).filter_by(user_id=same.id).one().revoked is False
+    assert s.query(RefreshToken).filter_by(user_id=cross.id).one().revoked is True
+
+
+def test_org_detail_grants_hide_other_resellers_grants(env):
+    """M1：二房東看客戶組織時，只看得到自己發出的授權；客戶看自己、平台看全部。"""
+    s, c, h, rs, eu = env["s"], env["c"], env["hdr"], env["rs"], env["eu"]
+    rs2 = create_org(s, "RivalReseller", "reseller")
+    add_reseller_customer(s, rs2.id, eu.id); s.commit()
+    add_org_member(s, 5, rs2, "reseller.manager")
+    rival = s.get(User, 5)
+    c.put("/camera-ownership/70", json={"reseller_org_id": rs.id}, headers=h(env["admin"]))
+    c.put("/camera-ownership/71", json={"reseller_org_id": rs2.id}, headers=h(env["admin"]))
+    assert c.post(f"/orgs/{eu.id}/grants", json={"camera_id": 70, "level": "full"},
+                  headers=h(env["rmgr"])).status_code == 201
+    assert c.post(f"/orgs/{eu.id}/grants", json={"camera_id": 71, "level": "full"},
+                  headers=h(rival)).status_code == 201
+    url = f"/orgs/{eu.id}"
+    assert [g["camera_id"] for g in c.get(url, headers=h(env["rmgr"])).json()["grants"]] == [70]
+    assert [g["camera_id"] for g in c.get(url, headers=h(rival)).json()["grants"]] == [71]
+    assert [g["camera_id"] for g in c.get(url, headers=h(env["emgr"])).json()["grants"]] == [70, 71]
+    assert [g["camera_id"] for g in c.get(url, headers=h(env["admin"])).json()["grants"]] == [70, 71]
+    # 成員有效權限也一樣：二房東只看得到自己授權的相機
+    eff = c.get(f"/orgs/{eu.id}/members/3/effective", headers=h(env["rmgr"])).json()
+    assert [x["camera_id"] for x in eff["cameras"]] == [70]
+    eff_plat = c.get(f"/orgs/{eu.id}/members/3/effective", headers=h(env["admin"])).json()
+    assert [x["camera_id"] for x in eff_plat["cameras"]] == [70, 71]
+
+
+def test_org_detail_members_need_members_permission(env):
+    """M1：沒有該組織 members 權限的人看組織詳情，成員清單是空的（欄位仍在）。"""
+    viewer = _eu_member(env, env["eu"], "euviewer")
+    body = env["c"].get(f"/orgs/{env['eu'].id}", headers=env["hdr"](viewer)).json()
+    assert body["members"] == []
+    full = env["c"].get(f"/orgs/{env['eu'].id}", headers=env["hdr"](env["emgr"])).json()
+    assert {m["username"] for m in full["members"]} == {"u3", "euviewer"}
+
+
+def _limited_manager(env, org, username, uid):
+    """自訂職務 {members, view}：能管成員，但權限比管理員小。"""
+    from permissions.org_roles import assign_member, create_role, update_role
+    s = env["s"]
+    role = create_role(s, org, f"人事{uid}")
+    update_role(s, role, actions=["members", "view"])
+    u = User(id=uid, username=username, email=f"{username}@x.com", role="reseller", is_active=True)
+    s.add(u); s.flush(); assign_member(s, u, org, role); s.commit()
+    return u, role
+
+
+def test_cannot_manage_stronger_member(env):
+    """M2：不能停用、重新啟用或改職務給權限比自己大的成員。"""
+    c, h, s, rs, plat = env["c"], env["hdr"], env["s"], env["rs"], env["plat"]
+    u, role = _limited_manager(env, rs, "hr1", 42)
+    r = c.post(f"/orgs/{rs.id}/members/{env['rmgr'].id}/deactivate", headers=h(u))
+    assert r.status_code == 403 and r.json()["detail"] == "不能管理權限比自己大的成員"
+    r = c.patch(f"/orgs/{rs.id}/members/{env['rmgr'].id}", json={"job_role_id": role.id}, headers=h(u))
+    assert r.status_code == 403
+    env["rmgr"].is_active = False; s.commit()
+    assert c.post(f"/orgs/{rs.id}/members/{env['rmgr'].id}/activate", headers=h(u)).status_code == 403
+    env["rmgr"].is_active = True; s.commit()
+    # 平台：自訂職務不能動系統管理員
+    pu, prole = _limited_manager(env, plat, "hr2", 43)
+    pu.role = "symotus_admin"; s.commit()
+    assert c.post(f"/orgs/{plat.id}/members/{env['admin'].id}/deactivate", headers=h(pu)).status_code == 403
+    assert c.patch(f"/orgs/{plat.id}/members/{env['admin'].id}", json={"job_role_id": prole.id},
+                   headers=h(pu)).status_code == 403
+    # 權限不比自己大的成員可以管
+    weak = _eu_member(env, rs, "weak1", "技術安裝", who="rmgr")
+    weak_role = s.get(OrgJobRole, weak.job_role_id)
+    org_roles.update_role(s, weak_role, actions=["view"]); s.commit()
+    assert c.post(f"/orgs/{rs.id}/members/{weak.id}/deactivate", headers=h(u)).status_code == 200

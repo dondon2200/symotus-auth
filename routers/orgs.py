@@ -11,7 +11,7 @@ from audit import log_action
 from auth import get_current_user, hash_password
 from config import settings
 from database import get_db
-from models import CameraGrant, GuestGrant, InviteToken, CameraOwnership, Organization, OrgJobRole, RefreshToken, ResellerCustomer, User
+from models import CameraAccess, CameraGrant, GuestGrant, InviteToken, CameraOwnership, Organization, OrgJobRole, RefreshToken, ResellerCustomer, User
 from permissions import org_roles
 from permissions.catalog import CAMERA_ACTIONS, TIER_FORBIDDEN, TIER_LEGACY_ROLE
 from permissions.engine import can, can_manage, can_org, check_user_and_org, member_actions, visible_camera_ids
@@ -120,9 +120,13 @@ def list_orgs(db: Session = Depends(get_db), user: User = Depends(get_current_us
 @router.get("/{org_id}")
 def get_org(org_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     o = _require_visible(db, user, org_id)
-    members = db.query(User).filter(User.org_id == o.id).order_by(User.id).all()
     body = _org_row(db, o)
-    body["members"] = [_member_out(db, m) for m in members]
+    # 成員清單要有該組織的 members 權限；沒有就回空清單（保留欄位形狀）
+    if can_manage(db, user, "members", o.id).allowed:
+        members = db.query(User).filter(User.org_id == o.id).order_by(User.id).all()
+        body["members"] = [_member_out(db, m) for m in members]
+    else:
+        body["members"] = []
     vis = _visible_org_ids(db, user)
     def _named(ids):
         return [{"id": x.id, "name": x.name} for x in db.query(Organization)
@@ -137,13 +141,24 @@ def get_org(org_id: int, db: Session = Depends(get_db), user: User = Depends(get
     body["owned_cameras"] = [{"camera_id": r.camera_id, "source": r.source}
                              for r in db.query(CameraOwnership).filter(CameraOwnership.reseller_org_id == o.id)
                              .order_by(CameraOwnership.camera_id).all()]
+    grants_q = db.query(CameraGrant).filter(CameraGrant.org_id == o.id, CameraGrant.revoked_at.is_(None))
+    granter = _grant_view_filter(db, user, o.id)
+    if granter is not None:
+        grants_q = grants_q.filter(CameraGrant.granted_by_org_id == granter)
     body["grants"] = [{"id": g.id, "camera_id": g.camera_id, "level": g.level,
                        "granted_by_org_id": g.granted_by_org_id, "source": g.source,
                        "created_at": g.created_at.isoformat() if g.created_at else None}
-                      for g in db.query(CameraGrant).filter(CameraGrant.org_id == o.id,
-                                                            CameraGrant.revoked_at.is_(None))
-                      .order_by(CameraGrant.camera_id).all()]
+                      for g in grants_q.order_by(CameraGrant.camera_id).all()]
     return body
+
+
+def _grant_view_filter(db: Session, user: User, org_id: int) -> Optional[int]:
+    """看某組織收到的授權時的範圍。None＝全部（平台成員、或看自己組織）；
+    否則回傳操作者自己的組織 id，只能看自己發出的授權（避免二房東看到其他二房東對同一客戶的授權）。"""
+    actor_org, _acts = _actor(db, user)
+    if actor_org.tier == "admin" or actor_org.id == org_id:
+        return None
+    return actor_org.id
 
 
 class OrgCreate(BaseModel):
@@ -364,11 +379,20 @@ class MemberPatch(BaseModel):
     job_role_id: int
 
 
+def _require_not_stronger(db: Session, user: User, m: User) -> None:
+    """目標成員目前職務的權限必須是操作者自己權限的子集（平台系統管理員自然通過）。"""
+    _org, acts = _actor(db, user)
+    target = org_roles.actions_now(db, m.job_role_id) if m.job_role_id else frozenset()
+    if not target <= acts:
+        raise HTTPException(403, "不能管理權限比自己大的成員")
+
+
 @router.patch("/{org_id}/members/{user_id}")
 def patch_member(org_id: int, user_id: int, body: MemberPatch, db: Session = Depends(get_db),
                  user: User = Depends(get_current_user)):
     o = _require_manage(db, user, "members", org_id)
     m = _member_or_404(db, org_id, user_id)
+    _require_not_stronger(db, user, m)
     role = _assignable_role(db, user, org_id, body.job_role_id)
     old = _role_name(db, m.job_role_id)
     _invariant(db, org_roles.assign_member, m, o, role)
@@ -377,15 +401,20 @@ def patch_member(org_id: int, user_id: int, body: MemberPatch, db: Session = Dep
     return _member_out(db, m)
 
 
+def _revoke_refresh_tokens(db: Session, m: User) -> None:
+    for t in db.query(RefreshToken).filter(RefreshToken.user_id == m.id,
+                                           RefreshToken.revoked == False).all():  # noqa: E712
+        t.revoked = True
+
+
 def _set_active(org_id: int, user_id: int, active: bool, db: Session, user: User) -> dict:
     _require_manage(db, user, "members", org_id)
     m = _member_or_404(db, org_id, user_id)
+    _require_not_stronger(db, user, m)
     _invariant(db, org_roles.set_active, m, active)
     if not active:
         # 停用即撤銷所有 refresh token，避免已登入的人繼續換票
-        for t in db.query(RefreshToken).filter(RefreshToken.user_id == m.id,
-                                               RefreshToken.revoked == False).all():  # noqa: E712
-            t.revoked = True
+        _revoke_refresh_tokens(db, m)
     log_action(db, user, "member.activate" if active else "member.deactivate", "user", m.id, f"org={org_id}")
     db.commit()
     return _member_out(db, m)
@@ -418,8 +447,19 @@ def transfer_member(org_id: int, user_id: int, body: MemberPatch, db: Session = 
     from_org = m.org_id
     src_org = db.get(Organization, from_org) if from_org else None
     from_tier = src_org.tier if src_org else None
+    # 舊表同步依每個帳號的 camera_access 推導組織授權與相機歸屬：帳號一搬，授權／歸屬會跟著人走。
+    # 非邀請連結來源的列（被授權或授權別人，判斷同 permissions.sync._is_link）要先由管理員處理
+    if db.query(CameraAccess).filter(
+            (CameraAccess.user_id == m.id) | (CameraAccess.granted_by == m.id),
+            CameraAccess.invitation_id.is_(None) | (CameraAccess.invitation_id == 0)).first():
+        raise HTTPException(400, "這個帳號還有相機分享（被分享或分享給別人），請先處理這些相機分享再移動組織")
     _invariant(db, org_roles.assign_member, m, target, role)
+    # 舊欄位 reseller_id 會讓同步替（舊二房東, 新組織）補客戶關係，搬移時一律清掉
+    m.reseller_id = None
     _sync_camera_binding(db, m, target, from_tier)
+    if from_tier != target.tier:
+        # 組織層級變了（舊角色欄位跟著變），撤銷 refresh token，讓他重新登入取得新身分
+        _revoke_refresh_tokens(db, m)
     log_action(db, user, "member.transfer", "user", m.id, f"org {from_org} -> {target.id} role={role.name}")
     db.commit()
     return _member_out(db, m)
@@ -443,7 +483,14 @@ def member_effective(org_id: int, user_id: int, db: Session = Depends(get_db),
         acts = member_actions(db, m, o) or frozenset()
         return {"user_id": m.id, "all_cameras": True, "actions": [a for a in CAMERA_ACTIONS if a in acts]}
     cams = []
-    for cid in sorted(visible_camera_ids(db, m) or set()):
+    cam_ids = visible_camera_ids(db, m) or set()
+    granter = _grant_view_filter(db, user, org_id)
+    if granter is not None:
+        # 二房東看客戶成員：只列自己授權給該組織的相機，不揭露其他二房東的授權與成員的個人分享
+        cam_ids &= {g.camera_id for g in db.query(CameraGrant).filter(
+            CameraGrant.org_id == org_id, CameraGrant.granted_by_org_id == granter,
+            CameraGrant.revoked_at.is_(None)).all()}
+    for cid in sorted(cam_ids):
         allowed = [a for a in CAMERA_ACTIONS if can(db, m, a, cid).allowed]
         if allowed:
             cams.append({"camera_id": cid, "relation": can(db, m, "view", cid).relation, "actions": allowed})
