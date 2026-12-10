@@ -305,6 +305,20 @@ def _assignable_role(db: Session, user: User, org_id: int, role_id: int) -> OrgJ
     return r
 
 
+def _sync_camera_binding(db: Session, m: User, org: Organization) -> None:
+    """Camera Backend 綁定跟著組織層級走。
+    平台成員沿用既有啟用中平台成員的綁定（才看得到相機）；離開平台就清掉，
+    避免前平台帳號仍能以平台身分取得 Camera Backend token。"""
+    if org.tier == "admin":
+        src = (db.query(User).filter(User.org_id == org.id, User.id != m.id,
+                                     User.camera_email.isnot(None),
+                                     User.is_active.is_(True)).order_by(User.id).first())
+        if src is not None:
+            m.camera_email, m.camera_user_id = src.camera_email, src.camera_user_id
+    else:
+        m.camera_email, m.camera_user_id = None, None
+
+
 class MemberCreate(BaseModel):
     username: str
     email: str
@@ -331,12 +345,7 @@ def create_member(org_id: int, body: MemberCreate, db: Session = Depends(get_db)
     m = User(username=username, email=email, full_name=(body.full_name or "").strip() or None,
              hashed_password=hash_password(body.password), role=TIER_LEGACY_ROLE[o.tier],
              is_active=True, created_by=user.id)
-    if o.tier == "admin":
-        # 平台成員要綁 Camera Backend 才看得到相機；沿用既有平台成員的綁定
-        src = (db.query(User).filter(User.org_id == o.id, User.camera_email.isnot(None),
-                                     User.is_active.is_(True)).order_by(User.id).first())
-        if src is not None:
-            m.camera_email, m.camera_user_id = src.camera_email, src.camera_user_id
+    _sync_camera_binding(db, m, o)
     db.add(m)
     db.flush()
     _invariant(db, org_roles.assign_member, m, o, role)
@@ -398,9 +407,11 @@ def transfer_member(org_id: int, user_id: int, body: MemberPatch, db: Session = 
     m = db.get(User, user_id)
     if m is None:
         raise HTTPException(404, "帳號不存在")
+    # 只有平台管理員能呼叫，搬移本身是平台的特權，所以不需要像新增／改職務那樣檢查越權
     role = _role_or_404(db, org_id, body.job_role_id)
     from_org = m.org_id
     _invariant(db, org_roles.assign_member, m, target, role)
+    _sync_camera_binding(db, m, target)
     log_action(db, user, "member.transfer", "user", m.id, f"org {from_org} -> {target.id} role={role.name}")
     db.commit()
     return _member_out(db, m)

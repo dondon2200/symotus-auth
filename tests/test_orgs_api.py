@@ -291,3 +291,80 @@ def test_transfer_platform_only(env):
     assert r.status_code == 200
     u = s.get(User, uid)
     assert (u.org_id, u.role) == (env["eu"].id, "end_user")
+
+
+def _plat_member(env, username):
+    """平台組織裡已綁 Camera Backend 的成員（技術維護）。"""
+    plat = env["plat"]
+    r = env["c"].post(f"/orgs/{plat.id}/members", headers=env["hdr"](env["admin"]), json={
+        "username": username, "email": f"{username}@x.com", "password": "Kx7p2Qm9tR",
+        "job_role_id": _role_id(env, plat, "技術維護")})
+    assert r.status_code == 201
+    return env["s"].query(User).filter_by(username=username).one().id
+
+
+def test_transfer_out_of_platform_clears_camera_binding(env):
+    c, h, s, rs = env["c"], env["hdr"], env["s"], env["rs"]
+    uid = _plat_member(env, "exops")
+    assert s.get(User, uid).camera_email == "admin@timelapse.com"
+    r = c.post(f"/orgs/{rs.id}/members/{uid}/transfer", json={"job_role_id": _role_id(env, rs, "業務")},
+               headers=h(env["admin"]))
+    assert r.status_code == 200
+    u = s.get(User, uid)
+    assert (u.org_id, u.camera_email, u.camera_user_id) == (rs.id, None, None)
+
+
+def test_transfer_into_platform_copies_camera_binding(env):
+    c, h, s, plat = env["c"], env["hdr"], env["s"], env["plat"]
+    c.post(f"/orgs/{env['rs'].id}/members", headers=h(env["rmgr"]), json={
+        "username": "joiner", "email": "jn@x.com", "password": "Kx7p2Qm9tR",
+        "job_role_id": _role_id(env, env["rs"], "業務")})
+    uid = s.query(User).filter_by(username="joiner").one().id
+    assert s.get(User, uid).camera_email is None
+    r = c.post(f"/orgs/{plat.id}/members/{uid}/transfer", json={"job_role_id": _role_id(env, plat, "技術維護")},
+               headers=h(env["admin"]))
+    assert r.status_code == 200
+    u = s.get(User, uid)
+    assert (u.role, u.camera_email, u.camera_user_id) == ("symotus_admin", "admin@timelapse.com", 1)
+
+
+def test_deactivate_revokes_refresh_tokens(env):
+    from datetime import datetime, timedelta
+    from models import RefreshToken
+    c, h, s, rs = env["c"], env["hdr"], env["s"], env["rs"]
+    c.post(f"/orgs/{rs.id}/members", headers=h(env["rmgr"]), json={
+        "username": "tok1", "email": "tok1@x.com", "password": "Kx7p2Qm9tR",
+        "job_role_id": _role_id(env, rs, "業務")})
+    uid = s.query(User).filter_by(username="tok1").one().id
+    s.add_all([RefreshToken(user_id=uid, token=f"t{i}", expires_at=datetime.utcnow() + timedelta(days=1),
+                            revoked=False) for i in range(2)]); s.commit()
+    assert c.post(f"/orgs/{rs.id}/members/{uid}/deactivate", headers=h(env["rmgr"])).status_code == 200
+    s.expire_all()
+    rows = s.query(RefreshToken).filter_by(user_id=uid).all()
+    assert len(rows) == 2 and all(t.revoked for t in rows)
+
+
+def _members_actor(env):
+    """二房東「業務」被平台加上 members：能管成員，但權限比「管理」職務小。"""
+    s, c, h, rs = env["s"], env["c"], env["hdr"], env["rs"]
+    sales = next(r for r in _roles(env, rs, "rmgr").json()["roles"] if r["name"] == "業務")
+    c.patch(f"/orgs/{rs.id}/job-roles/{sales['id']}", json={"actions": sales["actions"] + ["members"]},
+            headers=h(env["admin"]))
+    from permissions.org_roles import assign_member
+    u = User(id=41, username="sales2", email="s2@x.com", role="reseller", is_active=True)
+    s.add(u); s.flush(); assign_member(s, u, rs, s.get(OrgJobRole, sales["id"])); s.commit()
+    return u, sales
+
+
+def test_member_role_escalation_blocked(env):
+    c, h, s, rs = env["c"], env["hdr"], env["s"], env["rs"]
+    u, sales = _members_actor(env)
+    mgr_role = next(r for r in _roles(env, rs, "rmgr").json()["roles"] if r["name"] == "管理員")
+    r = c.post(f"/orgs/{rs.id}/members", headers=h(u), json={
+        "username": "esc1", "email": "esc1@x.com", "password": "Kx7p2Qm9tR", "job_role_id": mgr_role["id"]})
+    assert r.status_code == 403
+    r2 = c.patch(f"/orgs/{rs.id}/members/{u.id}", json={"job_role_id": mgr_role["id"]}, headers=h(u))
+    assert r2.status_code == 403
+    ok = c.post(f"/orgs/{rs.id}/members", headers=h(u), json={
+        "username": "esc2", "email": "esc2@x.com", "password": "Kx7p2Qm9tR", "job_role_id": sales["id"]})
+    assert ok.status_code == 201
