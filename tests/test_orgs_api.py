@@ -510,3 +510,34 @@ def test_grant_refused_for_locked_camera(env):
         assert ok.status_code == 201
     finally:
         invalidate_lock_cache()
+
+
+def test_effective_permissions(env):
+    c, h = env["c"], env["hdr"]
+    c.put("/camera-ownership/87", json={"reseller_org_id": env["rs"].id}, headers=h(env["admin"]))
+    c.post(f"/orgs/{env['eu'].id}/grants", json={"camera_id": 87, "level": "photos_stream"}, headers=h(env["rmgr"]))
+    body = c.get(f"/orgs/{env['eu'].id}/members/3/effective", headers=h(env["rmgr"])).json()
+    assert body["all_cameras"] is False
+    assert body["cameras"] == [{"camera_id": 87, "relation": "customer",
+                                "actions": ["view", "stream", "download", "timelapse", "link"]}]
+    plat = c.get(f"/orgs/{env['plat'].id}/members/1/effective", headers=h(env["admin"])).json()
+    assert plat["all_cameras"] is True and "engineering" in plat["actions"]
+
+
+def test_effective_self_and_forbidden(env):
+    c, h = env["c"], env["hdr"]
+    assert c.get(f"/orgs/{env['eu'].id}/members/3/effective", headers=h(env["emgr"])).status_code == 200
+    assert c.get(f"/orgs/{env['plat'].id}/members/1/effective", headers=h(env["rmgr"])).status_code == 403
+
+
+def test_camera_overview(env):
+    c, h = env["c"], env["hdr"]
+    c.put("/camera-ownership/87", json={"reseller_org_id": env["rs"].id}, headers=h(env["admin"]))
+    c.post(f"/orgs/{env['eu'].id}/grants", json={"camera_id": 87, "level": "full"}, headers=h(env["rmgr"]))
+    body = c.get("/camera-overview", headers=h(env["admin"])).json()
+    cam = next(x for x in body["cameras"] if x["camera_id"] == 87)
+    assert cam["owner_org_id"] == env["rs"].id and cam["owner_source"] == "manual"
+    assert cam["grants"] == [{"org_id": env["eu"].id, "level": "full", "source": "manual"}]
+    assert cam["guest_count"] == 0
+    assert body["orgs"][str(env["rs"].id)]["name"] == "Customervip"
+    assert c.get("/camera-overview", headers=h(env["rmgr"])).status_code == 403

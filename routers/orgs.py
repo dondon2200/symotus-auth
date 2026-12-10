@@ -11,10 +11,10 @@ from audit import log_action
 from auth import get_current_user, hash_password
 from config import settings
 from database import get_db
-from models import CameraGrant, InviteToken, CameraOwnership, Organization, OrgJobRole, RefreshToken, ResellerCustomer, User
+from models import CameraGrant, GuestGrant, InviteToken, CameraOwnership, Organization, OrgJobRole, RefreshToken, ResellerCustomer, User
 from permissions import org_roles
-from permissions.catalog import TIER_FORBIDDEN, TIER_LEGACY_ROLE
-from permissions.engine import can_manage, can_org, check_user_and_org, member_actions
+from permissions.catalog import CAMERA_ACTIONS, TIER_FORBIDDEN, TIER_LEGACY_ROLE
+from permissions.engine import can, can_manage, can_org, check_user_and_org, member_actions, visible_camera_ids
 from permissions.writes import InvariantError as WritesInvariant
 from permissions.writes import (add_reseller_customer, create_org, get_or_create_admin_org, grant_camera,
                                 revoke_grant, set_ownership)
@@ -431,6 +431,25 @@ class OrgInviteCreate(BaseModel):
     expires_hours: int = 168
 
 
+@router.get("/{org_id}/members/{user_id}/effective")
+def member_effective(org_id: int, user_id: int, db: Session = Depends(get_db),
+                     user: User = Depends(get_current_user)):
+    """成員實際可用的相機與動作。本人可看自己；看別人需要該組織的 members 權限。"""
+    if user.id != user_id:
+        _require_manage(db, user, "members", org_id)
+    m = _member_or_404(db, org_id, user_id)
+    o = _get_org_or_404(db, org_id)
+    if o.tier == "admin":
+        acts = member_actions(db, m, o) or frozenset()
+        return {"user_id": m.id, "all_cameras": True, "actions": [a for a in CAMERA_ACTIONS if a in acts]}
+    cams = []
+    for cid in sorted(visible_camera_ids(db, m) or set()):
+        allowed = [a for a in CAMERA_ACTIONS if can(db, m, a, cid).allowed]
+        if allowed:
+            cams.append({"camera_id": cid, "relation": can(db, m, "view", cid).relation, "actions": allowed})
+    return {"user_id": m.id, "all_cameras": False, "cameras": cams}
+
+
 def _invite_out(db: Session, inv: InviteToken) -> dict:
     return {"id": inv.id, "token": inv.token, "invite_url": f"{settings.FRONTEND_URL}/invite/{inv.token}",
             "email": inv.email, "job_role_id": inv.job_role_id, "job_role_name": _role_name(db, inv.job_role_id),
@@ -599,3 +618,25 @@ def put_ownership(camera_id: int, body: OwnershipBody, db: Session = Depends(get
     db.commit()
     return {"camera_id": camera_id, "reseller_org_id": body.reseller_org_id, "source": "manual",
             "previous_reseller_org_id": prev_org, "revoked_grants": revoked}
+
+
+@cam_router.get("/camera-overview")
+def camera_overview(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """相機總覽（負責單位、授權、訪客數），限平台成員。"""
+    org, _acts = _actor(db, user)
+    if org.tier != "admin":
+        raise HTTPException(403, "只有平台成員可以看相機總覽")
+    cams: dict = {}
+
+    def _cam(cid):
+        return cams.setdefault(cid, {"camera_id": cid, "owner_org_id": None, "owner_source": None,
+                                     "grants": [], "guest_count": 0})
+    for o in db.query(CameraOwnership).all():
+        c = _cam(o.camera_id)
+        c["owner_org_id"], c["owner_source"] = o.reseller_org_id, o.source
+    for g in db.query(CameraGrant).filter(CameraGrant.revoked_at.is_(None)).order_by(CameraGrant.org_id).all():
+        _cam(g.camera_id)["grants"].append({"org_id": g.org_id, "level": g.level, "source": g.source})
+    for gg in db.query(GuestGrant).filter(GuestGrant.revoked_at.is_(None)).all():
+        _cam(gg.camera_id)["guest_count"] += 1
+    orgs = {str(o.id): {"name": o.name, "tier": o.tier} for o in db.query(Organization).all()}
+    return {"orgs": orgs, "cameras": [cams[k] for k in sorted(cams)]}
