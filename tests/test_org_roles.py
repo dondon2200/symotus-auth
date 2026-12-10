@@ -172,19 +172,19 @@ def test_locked_sysadmin_role(s):
 
 
 def test_cannot_remove_last_manager_actions(s):
-    o, roles, _ = _manager_org(s)
+    o, roles, _ = _manager_org(s, "end_user")  # 暫時防護 4A I1：二房東組織的管理員職務有成員時不能縮小，改用客戶組織
     with pytest.raises(InvariantError, match="成員管理"):
-        update_role(s, roles["reseller.manager"], actions={"view"})
+        update_role(s, roles["end_user.manager"], actions={"view"})
 
 
 def test_delete_role_requires_move_to_when_members(s):
-    o, roles, _ = _manager_org(s)
-    u = add_user(s, 700, "reseller"); assign_member(s, u, o, roles["reseller.installer"])
+    o, roles, _ = _manager_org(s, "end_user")  # 暫時防護 4A I1：改用客戶組織（二房東組織不能放較小職務）
+    u = add_user(s, 700, "end_user"); assign_member(s, u, o, roles["end_user.viewer"])
     with pytest.raises(InvariantError, match="1 位成員"):
-        delete_role(s, roles["reseller.installer"])
-    moved = delete_role(s, roles["reseller.installer"], move_to=roles["reseller.sales"])
-    assert moved == 1 and s.get(User, 700).job_role_id == roles["reseller.sales"].id
-    assert s.get(OrgJobRole, roles["reseller.installer"].id) is None
+        delete_role(s, roles["end_user.viewer"])
+    moved = delete_role(s, roles["end_user.viewer"], move_to=roles["end_user.manager"])
+    assert moved == 1 and s.get(User, 700).job_role_id == roles["end_user.manager"].id
+    assert s.get(OrgJobRole, roles["end_user.viewer"].id) is None
 
 
 def test_delete_role_revokes_pending_invites_without_move_to(s):

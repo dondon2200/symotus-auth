@@ -43,7 +43,7 @@ def _invite(s, org, mgr, role_key, **kw):
 
 
 def test_register_with_org_invite_joins_org(env):
-    inv, role = _invite(env["s"], env["rs"], env["mgr"], "reseller.sales")
+    inv, role = _invite(env["s"], env["rs"], env["mgr"], "reseller.manager")
     r = env["c"].post("/auth/register", json={"username": "newsales", "email": "ns@x.com",
                                               "password": "Kx7p2Qm9tR", "invite_token": inv.token})
     assert r.status_code == 200, r.text
@@ -53,7 +53,7 @@ def test_register_with_org_invite_joins_org(env):
 
 
 def test_register_with_org_invite_whose_role_was_deleted(env):
-    inv, role = _invite(env["s"], env["rs"], env["mgr"], "reseller.sales")
+    inv, role = _invite(env["s"], env["rs"], env["mgr"], "reseller.manager")
     inv.job_role_id = 999999; env["s"].commit()
     r = env["c"].post("/auth/register", json={"username": "x1", "email": "x1@x.com",
                                               "password": "Kx7p2Qm9tR", "invite_token": inv.token})
@@ -73,7 +73,7 @@ def _legacy_invite(s, mgr):
 @pytest.mark.parametrize("kind", ["org", "legacy"])
 def test_register_reusing_accepted_invite_is_rejected(env, kind):
     s = env["s"]
-    inv = _invite(s, env["rs"], env["mgr"], "reseller.sales")[0] if kind == "org" else _legacy_invite(s, env["mgr"])
+    inv = _invite(s, env["rs"], env["mgr"], "reseller.manager")[0] if kind == "org" else _legacy_invite(s, env["mgr"])
     r1 = env["c"].post("/auth/register", json={"username": "first1", "email": "f1@x.com",
                                                "password": "Kx7p2Qm9tR", "invite_token": inv.token})
     assert r1.status_code == 200, r1.text
@@ -89,7 +89,7 @@ def test_register_race_invite_accepted_between_read_and_claim(env, monkeypatch, 
     from sqlalchemy import text
     import routers.auth as auth_mod
     s = env["s"]
-    inv = _invite(s, env["rs"], env["mgr"], "reseller.sales")[0] if kind == "org" else _legacy_invite(s, env["mgr"])
+    inv = _invite(s, env["rs"], env["mgr"], "reseller.manager")[0] if kind == "org" else _legacy_invite(s, env["mgr"])
     inv_id = inv.id
     real_hash = auth_mod.hash_password
 

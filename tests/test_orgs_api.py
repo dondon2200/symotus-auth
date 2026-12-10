@@ -171,29 +171,30 @@ def test_patch_role_actions_no_escalation(env):
 
 
 def test_patch_role_escalation_blocked(env):
-    """二房東業務被平台改成有 roles，但自己沒有 device：不能替別的職務加上 device。"""
-    s, c, h, rs = env["s"], env["c"], env["hdr"], env["rs"]
-    sales = next(r for r in _roles(env, rs, "rmgr").json()["roles"] if r["name"] == "業務")
-    c.patch(f"/orgs/{rs.id}/job-roles/{sales['id']}", json={"actions": sales["actions"] + ["roles"]},
-            headers=h(env["admin"]))
+    """客戶組織的唯讀職務被加上 roles，但自己沒有 settings：不能替別的職務加上 settings。
+    （暫時防護 4A I1：二房東組織不能放較小職務，改在客戶組織驗證同一條規則。）"""
+    s, c, h, eu = env["s"], env["c"], env["hdr"], env["eu"]
+    viewer = next(r for r in _roles(env, eu, "emgr").json()["roles"] if r["name"] == "唯讀")
+    c.patch(f"/orgs/{eu.id}/job-roles/{viewer['id']}", json={"actions": viewer["actions"] + ["roles"]},
+            headers=h(env["emgr"]))
     from permissions.org_roles import assign_member
-    u = User(id=40, username="sales1", email="s1@x.com", role="reseller", is_active=True)
-    s.add(u); s.flush(); assign_member(s, u, rs, s.get(OrgJobRole, sales["id"])); s.commit()
-    custom = c.post(f"/orgs/{rs.id}/job-roles", json={"name": "空白"}, headers=h(u)).json()
-    r = c.patch(f"/orgs/{rs.id}/job-roles/{custom['id']}", json={"actions": ["device"]}, headers=h(u))
+    u = User(id=40, username="sales1", email="s1@x.com", role="end_user", is_active=True)
+    s.add(u); s.flush(); assign_member(s, u, eu, s.get(OrgJobRole, viewer["id"])); s.commit()
+    custom = c.post(f"/orgs/{eu.id}/job-roles", json={"name": "空白"}, headers=h(u)).json()
+    r = c.patch(f"/orgs/{eu.id}/job-roles/{custom['id']}", json={"actions": ["settings"]}, headers=h(u))
     assert r.status_code == 403
 
 
 def test_delete_role_with_members_needs_move_to(env):
-    s, c, h, rs = env["s"], env["c"], env["hdr"], env["rs"]
-    roles = {r["name"]: r for r in _roles(env, rs, "rmgr").json()["roles"]}
+    s, c, h, rs = env["s"], env["c"], env["hdr"], env["eu"]
+    roles = {r["name"]: r for r in _roles(env, rs, "emgr").json()["roles"]}
     from permissions.org_roles import assign_member
-    u = User(id=41, username="inst1", email="i1@x.com", role="reseller", is_active=True)
-    s.add(u); s.flush(); assign_member(s, u, rs, s.get(OrgJobRole, roles["技術安裝"]["id"])); s.commit()
-    r = c.delete(f"/orgs/{rs.id}/job-roles/{roles['技術安裝']['id']}", headers=h(env["rmgr"]))
+    u = User(id=41, username="inst1", email="i1@x.com", role="end_user", is_active=True)
+    s.add(u); s.flush(); assign_member(s, u, rs, s.get(OrgJobRole, roles["唯讀"]["id"])); s.commit()
+    r = c.delete(f"/orgs/{rs.id}/job-roles/{roles['唯讀']['id']}", headers=h(env["emgr"]))
     assert r.status_code == 400 and "1 位成員" in r.json()["detail"]
-    r = c.delete(f"/orgs/{rs.id}/job-roles/{roles['技術安裝']['id']}?move_to={roles['業務']['id']}",
-                 headers=h(env["rmgr"]))
+    r = c.delete(f"/orgs/{rs.id}/job-roles/{roles['唯讀']['id']}?move_to={roles['管理員']['id']}",
+                 headers=h(env["emgr"]))
     assert r.status_code == 200 and r.json()["moved"] == 1
 
 
@@ -212,7 +213,7 @@ def test_create_member_account(env):
     c, h, rs = env["c"], env["hdr"], env["rs"]
     r = c.post(f"/orgs/{rs.id}/members", headers=h(env["rmgr"]), json={
         "username": "vip_installer01", "email": "Installer@Example.com", "password": "Kx7p2Qm9tR",
-        "job_role_id": _role_id(env, rs, "技術安裝")})
+        "job_role_id": _role_id(env, rs, "管理員")})
     assert r.status_code == 201
     u = env["s"].query(User).filter_by(username="vip_installer01").one()
     assert (u.org_id, u.role, u.email, u.is_active) == (rs.id, "reseller", "installer@example.com", True)
@@ -222,14 +223,14 @@ def test_create_member_account(env):
 def test_create_member_duplicate_email_message(env):
     r = env["c"].post(f"/orgs/{env['rs'].id}/members", headers=env["hdr"](env["rmgr"]), json={
         "username": "new1", "email": "u3@x.com", "password": "Kx7p2Qm9tR",
-        "job_role_id": _role_id(env, env["rs"], "業務")})
+        "job_role_id": _role_id(env, env["rs"], "管理員")})
     assert r.status_code == 409 and "其他組織" in r.json()["detail"]
 
 
 def test_create_member_short_password(env):
     r = env["c"].post(f"/orgs/{env['rs'].id}/members", headers=env["hdr"](env["rmgr"]), json={
         "username": "new2", "email": "n2@x.com", "password": "short",
-        "job_role_id": _role_id(env, env["rs"], "業務")})
+        "job_role_id": _role_id(env, env["rs"], "管理員")})
     assert r.status_code == 400
 
 
@@ -237,7 +238,7 @@ def test_platform_member_copies_camera_binding(env):
     plat = env["plat"]
     r = env["c"].post(f"/orgs/{plat.id}/members", headers=env["hdr"](env["admin"]), json={
         "username": "ops1", "email": "ops1@x.com", "password": "Kx7p2Qm9tR",
-        "job_role_id": _role_id(env, plat, "技術維護")})
+        "job_role_id": _role_id(env, plat, "系統管理員")})
     assert r.status_code == 201
     u = env["s"].query(User).filter_by(username="ops1").one()
     assert (u.role, u.camera_email, u.camera_user_id) == ("symotus_admin", "admin@timelapse.com", 1)
@@ -257,21 +258,22 @@ def test_reseller_adds_member_to_customer_org(env):
 
 def test_change_member_role_and_last_manager_guard(env):
     c, h, rs = env["c"], env["hdr"], env["rs"]
-    r = c.patch(f"/orgs/{rs.id}/members/2", json={"job_role_id": _role_id(env, rs, "業務")}, headers=h(env["admin"]))
-    assert r.status_code == 400  # 唯一的管理員不能改成業務
+    eu = env["eu"]
+    r = c.patch(f"/orgs/{eu.id}/members/3", json={"job_role_id": _role_id(env, eu, "唯讀")}, headers=h(env["admin"]))
+    assert r.status_code == 400  # 唯一的管理員不能改成唯讀
 
 
 def test_deactivate_and_activate(env):
-    c, h, rs, s = env["c"], env["hdr"], env["rs"], env["s"]
+    c, h, rs, s = env["c"], env["hdr"], env["eu"], env["s"]
     c.post(f"/orgs/{rs.id}/members", headers=h(env["rmgr"]), json={
         "username": "temp1", "email": "t1@x.com", "password": "Kx7p2Qm9tR",
-        "job_role_id": _role_id(env, rs, "業務")})
+        "job_role_id": _role_id(env, rs, "唯讀")})
     uid = s.query(User).filter_by(username="temp1").one().id
     assert c.post(f"/orgs/{rs.id}/members/{uid}/deactivate", headers=h(env["rmgr"])).status_code == 200
     assert s.get(User, uid).is_active is False
     assert c.post(f"/orgs/{rs.id}/members/{uid}/activate", headers=h(env["rmgr"])).status_code == 200
     assert s.get(User, uid).is_active is True
-    assert c.post(f"/orgs/{rs.id}/members/2/deactivate", headers=h(env["rmgr"])).status_code == 400
+    assert c.post(f"/orgs/{rs.id}/members/3/deactivate", headers=h(env["rmgr"])).status_code == 400
 
 
 def test_member_of_other_org_is_404(env):
@@ -283,7 +285,7 @@ def test_transfer_platform_only(env):
     c, h, s = env["c"], env["hdr"], env["s"]
     c.post(f"/orgs/{env['rs'].id}/members", headers=h(env["rmgr"]), json={
         "username": "mover", "email": "mv@x.com", "password": "Kx7p2Qm9tR",
-        "job_role_id": _role_id(env, env["rs"], "業務")})
+        "job_role_id": _role_id(env, env["rs"], "管理員")})
     uid = s.query(User).filter_by(username="mover").one().id
     body = {"job_role_id": _role_id(env, env["eu"], "唯讀")}
     assert c.post(f"/orgs/{env['eu'].id}/members/{uid}/transfer", json=body, headers=h(env["rmgr"])).status_code == 403
@@ -298,7 +300,7 @@ def _plat_member(env, username):
     plat = env["plat"]
     r = env["c"].post(f"/orgs/{plat.id}/members", headers=env["hdr"](env["admin"]), json={
         "username": username, "email": f"{username}@x.com", "password": "Kx7p2Qm9tR",
-        "job_role_id": _role_id(env, plat, "技術維護")})
+        "job_role_id": _role_id(env, plat, "系統管理員")})
     assert r.status_code == 201
     return env["s"].query(User).filter_by(username=username).one().id
 
@@ -307,7 +309,7 @@ def test_transfer_out_of_platform_clears_camera_binding(env):
     c, h, s, rs = env["c"], env["hdr"], env["s"], env["rs"]
     uid = _plat_member(env, "exops")
     assert s.get(User, uid).camera_email == "admin@timelapse.com"
-    r = c.post(f"/orgs/{rs.id}/members/{uid}/transfer", json={"job_role_id": _role_id(env, rs, "業務")},
+    r = c.post(f"/orgs/{rs.id}/members/{uid}/transfer", json={"job_role_id": _role_id(env, rs, "管理員")},
                headers=h(env["admin"]))
     assert r.status_code == 200
     u = s.get(User, uid)
@@ -318,10 +320,10 @@ def test_transfer_into_platform_copies_camera_binding(env):
     c, h, s, plat = env["c"], env["hdr"], env["s"], env["plat"]
     c.post(f"/orgs/{env['rs'].id}/members", headers=h(env["rmgr"]), json={
         "username": "joiner", "email": "jn@x.com", "password": "Kx7p2Qm9tR",
-        "job_role_id": _role_id(env, env["rs"], "業務")})
+        "job_role_id": _role_id(env, env["rs"], "管理員")})
     uid = s.query(User).filter_by(username="joiner").one().id
     assert s.get(User, uid).camera_email is None
-    r = c.post(f"/orgs/{plat.id}/members/{uid}/transfer", json={"job_role_id": _role_id(env, plat, "技術維護")},
+    r = c.post(f"/orgs/{plat.id}/members/{uid}/transfer", json={"job_role_id": _role_id(env, plat, "系統管理員")},
                headers=h(env["admin"]))
     assert r.status_code == 200
     u = s.get(User, uid)
@@ -334,7 +336,7 @@ def test_transfer_between_non_platform_orgs_keeps_camera_binding(env):
     rs2 = create_org(s, "AnotherReseller", "reseller"); s.commit()
     c.post(f"/orgs/{rs.id}/members", headers=h(env["rmgr"]), json={
         "username": "rmover", "email": "rm@x.com", "password": "Kx7p2Qm9tR",
-        "job_role_id": _role_id(env, rs, "業務")})
+        "job_role_id": _role_id(env, rs, "管理員")})
     u = s.query(User).filter_by(username="rmover").one()
     u.camera_email, u.camera_user_id = "r@x.com", 55; s.commit()
     r = c.post(f"/orgs/{rs2.id}/members/{u.id}/transfer", json={"job_role_id": _role_id(env, rs2, "管理員")},
@@ -350,7 +352,7 @@ def test_deactivate_revokes_refresh_tokens(env):
     c, h, s, rs = env["c"], env["hdr"], env["s"], env["rs"]
     c.post(f"/orgs/{rs.id}/members", headers=h(env["rmgr"]), json={
         "username": "tok1", "email": "tok1@x.com", "password": "Kx7p2Qm9tR",
-        "job_role_id": _role_id(env, rs, "業務")})
+        "job_role_id": _role_id(env, rs, "管理員")})
     uid = s.query(User).filter_by(username="tok1").one().id
     s.add_all([RefreshToken(user_id=uid, token=f"t{i}", expires_at=datetime.utcnow() + timedelta(days=1),
                             revoked=False) for i in range(2)]); s.commit()
@@ -361,21 +363,22 @@ def test_deactivate_revokes_refresh_tokens(env):
 
 
 def _members_actor(env):
-    """二房東「業務」被平台加上 members：能管成員，但權限比「管理」職務小。"""
-    s, c, h, rs = env["s"], env["c"], env["hdr"], env["rs"]
-    sales = next(r for r in _roles(env, rs, "rmgr").json()["roles"] if r["name"] == "業務")
-    c.patch(f"/orgs/{rs.id}/job-roles/{sales['id']}", json={"actions": sales["actions"] + ["members"]},
-            headers=h(env["admin"]))
+    """客戶「唯讀」被加上 members：能管成員，但權限比「管理員」小。
+    （暫時防護 4A I1：二房東組織不能放較小職務，改在客戶組織驗證越權規則。）"""
+    s, c, h, eu = env["s"], env["c"], env["hdr"], env["eu"]
+    viewer = next(r for r in _roles(env, eu, "emgr").json()["roles"] if r["name"] == "唯讀")
+    c.patch(f"/orgs/{eu.id}/job-roles/{viewer['id']}", json={"actions": viewer["actions"] + ["members"]},
+            headers=h(env["emgr"]))
     from permissions.org_roles import assign_member
-    u = User(id=41, username="sales2", email="s2@x.com", role="reseller", is_active=True)
-    s.add(u); s.flush(); assign_member(s, u, rs, s.get(OrgJobRole, sales["id"])); s.commit()
-    return u, sales
+    u = User(id=41, username="sales2", email="s2@x.com", role="end_user", is_active=True)
+    s.add(u); s.flush(); assign_member(s, u, eu, s.get(OrgJobRole, viewer["id"])); s.commit()
+    return u, viewer
 
 
 def test_member_role_escalation_blocked(env):
-    c, h, s, rs = env["c"], env["hdr"], env["s"], env["rs"]
+    c, h, s, rs = env["c"], env["hdr"], env["s"], env["eu"]
     u, sales = _members_actor(env)
-    mgr_role = next(r for r in _roles(env, rs, "rmgr").json()["roles"] if r["name"] == "管理員")
+    mgr_role = next(r for r in _roles(env, rs, "emgr").json()["roles"] if r["name"] == "管理員")
     r = c.post(f"/orgs/{rs.id}/members", headers=h(u), json={
         "username": "esc1", "email": "esc1@x.com", "password": "Kx7p2Qm9tR", "job_role_id": mgr_role["id"]})
     assert r.status_code == 403
@@ -388,10 +391,10 @@ def test_member_role_escalation_blocked(env):
 
 def test_org_invite_create_list_revoke(env):
     c, h, rs = env["c"], env["hdr"], env["rs"]
-    r = c.post(f"/orgs/{rs.id}/invites", json={"job_role_id": _role_id(env, rs, "業務")}, headers=h(env["rmgr"]))
+    r = c.post(f"/orgs/{rs.id}/invites", json={"job_role_id": _role_id(env, rs, "管理員")}, headers=h(env["rmgr"]))
     assert r.status_code == 201
     inv = r.json()
-    assert inv["invite_url"].endswith(f"/invite/{inv['token']}") and inv["job_role_name"] == "業務"
+    assert inv["invite_url"].endswith(f"/invite/{inv['token']}") and inv["job_role_name"] == "管理員"
     assert [i["token"] for i in c.get(f"/orgs/{rs.id}/invites", headers=h(env["rmgr"])).json()] == [inv["token"]]
     assert c.delete(f"/orgs/{rs.id}/invites/{inv['token']}", headers=h(env["rmgr"])).status_code == 200
     assert c.get(f"/orgs/{rs.id}/invites", headers=h(env["rmgr"])).json() == []
@@ -399,7 +402,7 @@ def test_org_invite_create_list_revoke(env):
 
 def test_org_invite_rejects_bad_expiry_and_escalation(env):
     c, h, plat = env["c"], env["hdr"], env["plat"]
-    r = c.post(f"/orgs/{env['rs'].id}/invites", json={"job_role_id": _role_id(env, env["rs"], "業務"),
+    r = c.post(f"/orgs/{env['rs'].id}/invites", json={"job_role_id": _role_id(env, env["rs"], "管理員"),
                                                       "expires_hours": 0}, headers=h(env["rmgr"]))
     assert r.status_code == 400
     r = c.post(f"/orgs/{plat.id}/invites", json={"job_role_id": _role_id(env, plat, "系統管理員")},
@@ -573,7 +576,7 @@ def test_transfer_refused_when_account_has_direct_camera_access(env, side):
     """I2b：帳號還有非連結的 camera_access（被授權或授權別人），搬移會讓同步把授權／歸屬一起帶走 → 400。"""
     from tests.perm_helpers import add_access
     s, c, h, rs, eu = env["s"], env["c"], env["hdr"], env["rs"], env["eu"]
-    u = _eu_member(env, rs, "accmover", "業務", who="rmgr")
+    u = _eu_member(env, rs, "accmover", "管理員", who="rmgr")
     if side == "grantee":
         add_access(s, 60, u, env["rmgr"].id, "full")
     else:
@@ -590,7 +593,7 @@ def test_transfer_allowed_with_only_link_camera_access(env):
     from models import CameraInvitation
     from tests.perm_helpers import add_access
     s, c, h, rs, eu = env["s"], env["c"], env["hdr"], env["rs"], env["eu"]
-    u = _eu_member(env, rs, "linkmover", "業務", who="rmgr")
+    u = _eu_member(env, rs, "linkmover", "管理員", who="rmgr")
     inv = CameraInvitation(camera_id=62, inviter_id=env["rmgr"].id, token="lnk62", permission_level="stream_only")
     s.add(inv); s.commit()
     add_access(s, 62, u, env["rmgr"].id, "stream_only", invitation_id=inv.id)
@@ -605,8 +608,8 @@ def test_transfer_revokes_refresh_tokens_only_when_tier_changes(env):
     from models import RefreshToken
     s, c, h, rs, eu = env["s"], env["c"], env["hdr"], env["rs"], env["eu"]
     rs2 = create_org(s, "SameTier", "reseller"); s.commit()
-    same = _eu_member(env, rs, "sametier", "業務", who="rmgr")
-    cross = _eu_member(env, rs, "crosstier", "業務", who="rmgr")
+    same = _eu_member(env, rs, "sametier", "管理員", who="rmgr")
+    cross = _eu_member(env, rs, "crosstier", "管理員", who="rmgr")
     for u in (same, cross):
         s.add(RefreshToken(user_id=u.id, token=f"rt{u.id}", expires_at=datetime.utcnow() + timedelta(days=1),
                            revoked=False))
@@ -654,36 +657,42 @@ def test_org_detail_members_need_members_permission(env):
     assert {m["username"] for m in full["members"]} == {"u3", "euviewer"}
 
 
-def _limited_manager(env, org, username, uid):
-    """自訂職務 {members, view}：能管成員，但權限比管理員小。"""
+def _limited_manager(env, org, username, uid, direct=False):
+    """自訂職務 {members, view}：能管成員，但權限比管理員小。
+    direct=True 時繞過指派防護直接寫欄位（暫時防護 4A I1 之後，平台／二房東組織無法正常指派較小職務）。"""
     from permissions.org_roles import assign_member, create_role, update_role
     s = env["s"]
     role = create_role(s, org, f"人事{uid}")
     update_role(s, role, actions=["members", "view"])
-    u = User(id=uid, username=username, email=f"{username}@x.com", role="reseller", is_active=True)
-    s.add(u); s.flush(); assign_member(s, u, org, role); s.commit()
+    legacy = {"admin": "symotus_admin", "reseller": "reseller", "end_user": "end_user"}[org.tier]
+    u = User(id=uid, username=username, email=f"{username}@x.com", role=legacy, is_active=True)
+    s.add(u); s.flush()
+    if direct:
+        u.org_id, u.job_role_id, u.job_role = org.id, role.id, None
+    else:
+        assign_member(s, u, org, role)
+    s.commit()
     return u, role
 
 
 def test_cannot_manage_stronger_member(env):
     """M2：不能停用、重新啟用或改職務給權限比自己大的成員。"""
-    c, h, s, rs, plat = env["c"], env["hdr"], env["s"], env["rs"], env["plat"]
+    c, h, s, rs, plat = env["c"], env["hdr"], env["s"], env["eu"], env["plat"]  # rs 在此指客戶組織（暫時防護 4A I1）
     u, role = _limited_manager(env, rs, "hr1", 42)
-    r = c.post(f"/orgs/{rs.id}/members/{env['rmgr'].id}/deactivate", headers=h(u))
+    r = c.post(f"/orgs/{rs.id}/members/{env['emgr'].id}/deactivate", headers=h(u))
     assert r.status_code == 403 and r.json()["detail"] == "不能管理權限比自己大的成員"
-    r = c.patch(f"/orgs/{rs.id}/members/{env['rmgr'].id}", json={"job_role_id": role.id}, headers=h(u))
+    r = c.patch(f"/orgs/{rs.id}/members/{env['emgr'].id}", json={"job_role_id": role.id}, headers=h(u))
     assert r.status_code == 403
-    env["rmgr"].is_active = False; s.commit()
-    assert c.post(f"/orgs/{rs.id}/members/{env['rmgr'].id}/activate", headers=h(u)).status_code == 403
-    env["rmgr"].is_active = True; s.commit()
+    env["emgr"].is_active = False; s.commit()
+    assert c.post(f"/orgs/{rs.id}/members/{env['emgr'].id}/activate", headers=h(u)).status_code == 403
+    env["emgr"].is_active = True; s.commit()
     # 平台：自訂職務不能動系統管理員
-    pu, prole = _limited_manager(env, plat, "hr2", 43)
-    pu.role = "symotus_admin"; s.commit()
+    pu, prole = _limited_manager(env, plat, "hr2", 43, direct=True)
     assert c.post(f"/orgs/{plat.id}/members/{env['admin'].id}/deactivate", headers=h(pu)).status_code == 403
     assert c.patch(f"/orgs/{plat.id}/members/{env['admin'].id}", json={"job_role_id": prole.id},
                    headers=h(pu)).status_code == 403
     # 權限不比自己大的成員可以管
-    weak = _eu_member(env, rs, "weak1", "技術安裝", who="rmgr")
+    weak = _eu_member(env, rs, "weak1", "唯讀", who="emgr")
     weak_role = s.get(OrgJobRole, weak.job_role_id)
     org_roles.update_role(s, weak_role, actions=["view"]); s.commit()
     assert c.post(f"/orgs/{rs.id}/members/{weak.id}/deactivate", headers=h(u)).status_code == 200

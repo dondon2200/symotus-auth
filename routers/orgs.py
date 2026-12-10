@@ -509,6 +509,10 @@ def create_org_invite(org_id: int, body: OrgInviteCreate, db: Session = Depends(
                       user: User = Depends(get_current_user)):
     o = _require_manage(db, user, "members", org_id)
     role = _assignable_role(db, user, org_id, body.job_role_id)
+    try:  # 暫時防護（子專案 4A I1）：舊閘門改走 engine 後移除
+        org_roles.assert_assignable_tier_role(db, o, role)
+    except org_roles.InvariantError as e:
+        raise HTTPException(400, str(e))
     if not 1 <= body.expires_hours <= 720:
         raise HTTPException(400, "有效期限要在 1 小時到 30 天之間")
     email = (body.email or "").strip().casefold() or None
