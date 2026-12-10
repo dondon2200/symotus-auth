@@ -540,7 +540,8 @@ def test_camera_overview(env):
     body = c.get("/camera-overview", headers=h(env["admin"])).json()
     cam = next(x for x in body["cameras"] if x["camera_id"] == 87)
     assert cam["owner_org_id"] == env["rs"].id and cam["owner_source"] == "manual"
-    assert cam["grants"] == [{"org_id": env["eu"].id, "level": "full", "source": "manual"}]
+    assert cam["grants"] == [{"org_id": env["eu"].id, "level": "full", "source": "manual",
+                              "granted_by_org_id": env["rs"].id}]
     assert cam["guest_count"] == 0
     assert body["orgs"][str(env["rs"].id)]["name"] == "Customervip"
     assert c.get("/camera-overview", headers=h(env["rmgr"])).status_code == 403

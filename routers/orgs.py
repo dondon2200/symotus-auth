@@ -689,7 +689,8 @@ def camera_overview(db: Session = Depends(get_db), user: User = Depends(get_curr
         c = _cam(o.camera_id)
         c["owner_org_id"], c["owner_source"] = o.reseller_org_id, o.source
     for g in db.query(CameraGrant).filter(CameraGrant.revoked_at.is_(None)).order_by(CameraGrant.org_id).all():
-        _cam(g.camera_id)["grants"].append({"org_id": g.org_id, "level": g.level, "source": g.source})
+        _cam(g.camera_id)["grants"].append({"org_id": g.org_id, "level": g.level, "source": g.source,
+                                           "granted_by_org_id": g.granted_by_org_id})
     for gg in db.query(GuestGrant).filter(GuestGrant.revoked_at.is_(None)).all():
         _cam(gg.camera_id)["guest_count"] += 1
     orgs = {str(o.id): {"name": o.name, "tier": o.tier} for o in db.query(Organization).all()}
