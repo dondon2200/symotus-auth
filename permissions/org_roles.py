@@ -91,3 +91,141 @@ def backfill_org_roles(db: Session) -> int:
     db.commit()
     invalidate_cache()
     return n
+
+
+# ── 查詢 ─────────────────────────────────────────────────
+def is_locked(role: OrgJobRole) -> bool:
+    return role.template_key == LOCKED_TEMPLATE
+
+
+def member_count(db: Session, role_id: int) -> int:
+    return db.query(User).filter(User.job_role_id == role_id).count()
+
+
+def _org_of_role(db: Session, role: OrgJobRole) -> Organization:
+    org = db.get(Organization, role.org_id)
+    if org is None:
+        raise InvariantError("職務所屬的組織不存在")
+    return org
+
+
+def _clean_name(db: Session, org_id: int, name: str, exclude_id: Optional[int] = None) -> str:
+    name = (name or "").strip()
+    if not name:
+        raise InvariantError("職務名稱不能空白")
+    if len(name) > NAME_MAX:
+        raise InvariantError(f"職務名稱最多 {NAME_MAX} 個字")
+    q = db.query(OrgJobRole).filter(OrgJobRole.org_id == org_id, OrgJobRole.name == name)
+    if exclude_id is not None:
+        q = q.filter(OrgJobRole.id != exclude_id)
+    if q.first():
+        raise InvariantError("同一個組織裡已經有同名的職務")
+    return name
+
+
+def _check_actions(org: Organization, actions) -> frozenset:
+    actions = frozenset(actions)
+    unknown = actions - frozenset(ALL_ACTIONS)
+    if unknown:
+        raise InvariantError(f"未知的動作：{', '.join(sorted(unknown))}")
+    bad = actions & TIER_FORBIDDEN[org.tier]
+    if bad:
+        raise InvariantError(f"這個組織層級不能有：{', '.join(sorted(bad))}")
+    return actions
+
+
+# ── 不鎖死 ──────────────────────────────────────────────
+def assert_manager_kept(db: Session, org_id: Optional[int], *, allow_empty: bool = True) -> None:
+    """組織還有成員（不論是否停用）時，至少一位「啟用中」成員的職務同時有 members 與 roles。"""
+    if org_id is None:
+        return
+    members = db.query(User).filter(User.org_id == org_id).all()
+    if not members and allow_empty:
+        return
+    for u in members:
+        if u.is_active and u.job_role_id and MANAGE_ACTIONS <= actions_now(db, u.job_role_id):
+            return
+    raise InvariantError("組織至少要保留一位啟用中的成員，其職務同時有「成員管理」與「職務管理」")
+
+
+# ── 寫入 ─────────────────────────────────────────────────
+def create_role(db: Session, org: Organization, name: str, *, description: Optional[str] = None,
+                copy_from: Optional[OrgJobRole] = None, by: Optional[int] = None) -> OrgJobRole:
+    if copy_from is not None and copy_from.org_id != org.id:
+        raise InvariantError("只能複製同一個組織的職務")
+    role = OrgJobRole(org_id=org.id, name=_clean_name(db, org.id, name),
+                      description=(description or "").strip() or None, created_by=by, updated_by=by)
+    db.add(role)
+    db.flush()
+    if copy_from is not None:
+        _write_actions(db, role, actions_now(db, copy_from.id) - TIER_FORBIDDEN[org.tier])
+    invalidate_cache()
+    return role
+
+
+def update_role(db: Session, role: OrgJobRole, *, name: Optional[str] = None,
+                description: Optional[str] = None, actions=None, by: Optional[int] = None) -> OrgJobRole:
+    org = _org_of_role(db, role)
+    if name is not None:
+        role.name = _clean_name(db, org.id, name, exclude_id=role.id)
+    if description is not None:
+        role.description = description.strip() or None
+    if actions is not None:
+        new = _check_actions(org, actions)
+        if is_locked(role) and new != actions_now(db, role.id):
+            raise InvariantError("系統管理員職務的權限固定全開，不能修改")
+        _write_actions(db, role, new)
+        assert_manager_kept(db, org.id)
+    role.updated_by = by
+    db.flush()
+    invalidate_cache()
+    return role
+
+
+def delete_role(db: Session, role: OrgJobRole, *, move_to: Optional[OrgJobRole] = None,
+                by: Optional[int] = None) -> int:
+    if is_locked(role):
+        raise InvariantError("系統管理員職務不能刪除")
+    members = db.query(User).filter(User.job_role_id == role.id).all()
+    if move_to is not None and (move_to.org_id != role.org_id or move_to.id == role.id):
+        raise InvariantError("成員只能改用同一個組織的其他職務")
+    if members and move_to is None:
+        raise InvariantError(f"還有 {len(members)} 位成員使用這個職務，請先指定他們改用的職務")
+    for u in members:
+        u.job_role_id, u.job_role = move_to.id, move_to.template_key
+    for inv in db.query(InviteToken).filter(InviteToken.job_role_id == role.id,
+                                            InviteToken.status == "pending").all():
+        if move_to is not None:
+            inv.job_role_id = move_to.id
+        else:
+            inv.status = "revoked"
+    db.query(OrgJobRoleAction).filter(OrgJobRoleAction.role_id == role.id).delete(synchronize_session=False)
+    org_id = role.org_id
+    db.delete(role)
+    db.flush()
+    assert_manager_kept(db, org_id)
+    invalidate_cache()
+    return len(members)
+
+
+def assign_member(db: Session, user: User, org: Organization, role: OrgJobRole) -> None:
+    """把帳號放進 org 並套用 role；同時讓舊欄位 users.role 與組織層級一致。"""
+    if role.org_id != org.id:
+        raise InvariantError("職務不屬於這個組織")
+    old_org_id = user.org_id
+    user.org_id, user.job_role_id, user.job_role = org.id, role.id, role.template_key
+    user.role = TIER_LEGACY_ROLE[org.tier]
+    if org.tier != "end_user":
+        user.reseller_id = None
+    db.flush()
+    if old_org_id and old_org_id != org.id:
+        # 成員搬走後，舊組織不能沒人管（連清空也不行）
+        assert_manager_kept(db, old_org_id, allow_empty=False)
+    assert_manager_kept(db, org.id)
+
+
+def set_active(db: Session, user: User, active: bool) -> None:
+    user.is_active = bool(active)
+    db.flush()
+    if not active:
+        assert_manager_kept(db, user.org_id)
