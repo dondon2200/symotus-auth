@@ -95,12 +95,12 @@ def test_assign_role_must_be_subset_and_same_tier(w):
 
 
 def test_assign_role_cannot_exceed_own_actions(w):
-    from models import JobRolePermission
-    # 把 reseller.manager 的 settings 拿掉，管理員就不能指派有 settings 的 installer
-    w["s"].query(JobRolePermission).filter_by(job_role="reseller.manager", action="settings").delete()
-    w["s"].add(JobRolePermission(tier="reseller", job_role="reseller.manager", action="settings", allowed=False))
-    w["s"].commit(); invalidate_role_actions_cache()
+    from models import OrgJobRoleAction
+    from permissions import org_roles
+    # 把甲代理「管理員」職務（組織自己的副本）的 settings 拿掉，管理員就不能指派有 settings 的 installer
     mgr = w["person"](1, w["r1"], "reseller.manager")
+    w["s"].query(OrgJobRoleAction).filter_by(role_id=mgr.job_role_id, action="settings").delete()
+    w["s"].commit(); org_roles.invalidate_cache()
     assert can_assign_role(w["s"], mgr, "reseller.installer", w["r1"].id).reason == "exceeds_own_actions"
 
 

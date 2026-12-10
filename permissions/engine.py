@@ -8,9 +8,9 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from models import CameraGrant, CameraOwnership, GuestGrant, Organization, ResellerCustomer, User
+from models import CameraGrant, CameraOwnership, GuestGrant, Organization, OrgJobRole, ResellerCustomer, User
 from permissions.catalog import (
-    CAMERA_ACTIONS, GUEST_ACTIONS, JOB_ROLE_TIER, LEVEL_ACTIONS, role_actions,
+    CAMERA_ACTIONS, GUEST_ACTIONS, JOB_ROLE_TIER, LEVEL_ACTIONS, TIER_FORBIDDEN, role_actions,
 )
 from services.billing_v2 import locked_camera_ids
 
@@ -31,7 +31,15 @@ def _org_of(db: Session, user: User) -> Optional[Organization]:
 
 
 def member_actions(db: Session, user: User, org: Organization) -> Optional[frozenset]:
-    """組織成員的職務動作；職務與組織層級不符 → None（fail-closed）。"""
+    """組織成員的職務動作。職務不屬於這個組織 → None（fail-closed）。
+
+    子專案 4A：有 job_role_id 時讀組織自己的職務；沒有時退回範本代號（回填前的舊資料）。"""
+    if user.job_role_id:
+        from permissions.org_roles import role_action_set
+        role = db.get(OrgJobRole, user.job_role_id)
+        if role is None or role.org_id != org.id:
+            return None
+        return role_action_set(db, role.id) - TIER_FORBIDDEN.get(org.tier, frozenset())
     if not user.job_role or JOB_ROLE_TIER.get(user.job_role) != org.tier:
         return None
     return role_actions(db, user.job_role)

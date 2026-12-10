@@ -33,6 +33,8 @@ def create_org(db: Session, name: str, tier: str, created_by: Optional[int] = No
     org = Organization(name=name, tier=tier, status="active", created_by=created_by)
     db.add(org)
     db.flush()
+    from permissions.org_roles import seed_org_roles  # 避免循環匯入
+    seed_org_roles(db, org, by=created_by)
     return org
 
 
@@ -42,9 +44,14 @@ def get_or_create_admin_org(db: Session) -> Organization:
 
 
 def set_member(db: Session, user: User, org: Organization, job_role: str) -> None:
+    """依範本代號放進組織（同步與腳本用）。新程式請用 org_roles.assign_member。"""
     if JOB_ROLE_TIER.get(job_role) != org.tier:
         raise InvariantError(f"職務 {job_role} 不屬於 {org.tier} 組織")
-    user.org_id, user.job_role = org.id, job_role
+    from permissions.org_roles import seed_org_roles
+    role = seed_org_roles(db, org).get(job_role)
+    if role is None:
+        raise InvariantError(f"組織 {org.name} 沒有由 {job_role} 複製的職務")
+    user.org_id, user.job_role, user.job_role_id = org.id, job_role, role.id
     db.flush()
 
 

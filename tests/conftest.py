@@ -44,9 +44,12 @@ _TABLES = [
 def _reset_billing_lock_cache():
     """鎖定狀態有 10 秒程序內快取；每個測試的 DB 都是新的，不清會讀到上一個測試的結果。"""
     from services.billing_v2 import invalidate_lock_cache
+    from permissions.org_roles import invalidate_cache as _invalidate_org_roles
     invalidate_lock_cache()
+    _invalidate_org_roles()
     yield
     invalidate_lock_cache()
+    _invalidate_org_roles()
 
 
 @pytest.fixture()

@@ -110,7 +110,7 @@ def test_customer_role_mismatch_still_allows_guest_path(w):
     # 客戶路徑因職務不符被跳過，不應擋掉同一人的訪客路徑
     grant_camera(w["s"], CAM, w["eu"].id, w["r1"].id, "full"); w["s"].commit()
     u = w["person"](1, w["eu"], "end_user.manager")
-    u.job_role = "reseller.manager"; w["s"].commit()
+    u.job_role, u.job_role_id = "reseller.manager", None; w["s"].commit()  # 回填前的舊資料：只有字串
     grant_guest(w["s"], CAM, u.id, "photos_stream"); w["s"].commit()
     d = can(w["s"], u, "view", CAM)
     assert d.allowed and d.relation == "guest"
@@ -120,7 +120,7 @@ def test_customer_role_mismatch_still_allows_guest_path(w):
 def test_customer_role_mismatch_without_guest_denied(w):
     grant_camera(w["s"], CAM, w["eu"].id, w["r1"].id, "full"); w["s"].commit()
     u = w["person"](1, w["eu"], "end_user.manager")
-    u.job_role = "reseller.manager"; w["s"].commit()
+    u.job_role, u.job_role_id = "reseller.manager", None; w["s"].commit()  # 回填前的舊資料：只有字串
     assert can(w["s"], u, "view", CAM).reason == "job_role_mismatch"
 
 
@@ -150,7 +150,7 @@ def test_engineering_platform_only_even_if_widened(w):
 
 def test_job_role_tier_mismatch_denied(w):
     u = w["person"](1, w["r1"], "reseller.manager")
-    u.job_role = "end_user.manager"; w["s"].commit()
+    u.job_role, u.job_role_id = "end_user.manager", None; w["s"].commit()  # 回填前的舊資料：只有字串
     assert can(w["s"], u, "view", CAM).reason == "job_role_mismatch"
 
 

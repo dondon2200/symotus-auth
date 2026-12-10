@@ -388,6 +388,16 @@ async def startup():
                     seed_job_role_permissions(_s)
             except Exception as e:
                 logger.warning(f"seed_job_role_permissions: {e}")
+            # 子專案 4A：每個組織複製一份職務、回填 users.job_role_id（可重跑，判斷結果不變）
+            try:
+                from database import SessionLocal
+                from permissions.org_roles import backfill_org_roles
+                with SessionLocal() as _s:
+                    n = backfill_org_roles(_s)
+                if n:
+                    logger.info(f"backfill_org_roles: 回填 {n} 位成員的 job_role_id")
+            except Exception as e:
+                logger.warning(f"backfill_org_roles: {e}")
             # 回收上一個進程留下的 GDrive 下載孤兒（部署／SIGKILL 會讓它們永遠停在
             # downloading）。必須在開放流量前做，否則使用者會看到永遠不動的進度條。
             try:
