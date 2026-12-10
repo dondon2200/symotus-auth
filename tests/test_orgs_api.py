@@ -704,3 +704,58 @@ def test_job_roles_list_has_assignable_flag(env):
     body = c.get(f"/orgs/{rs.id}/job-roles", headers=h(env["admin"])).json()
     flags = {r["template_key"]: r["assignable"] for r in body["roles"]}
     assert flags == {"reseller.manager": True, "reseller.sales": False, "reseller.installer": False}
+
+
+# ───────────── 子專案 4B-2：訪客清單與撤銷 ─────────────
+
+def _guest(env, camera_id, username, *, with_org=False, invitation_id=9):
+    from models import CameraAccess
+    from permissions.writes import grant_guest
+    s = env["s"]
+    u = User(username=username, email=f"{username}@x.com", hashed_password="x", role="end_user",
+             is_active=True, org_id=env["eu"].id if with_org else None)
+    s.add(u); s.flush()
+    s.add(CameraAccess(camera_id=camera_id, user_id=u.id, granted_by=env["admin"].id,
+                       permission_level="photos_stream", invitation_id=invitation_id))
+    grant_guest(s, camera_id, u.id, "photos_stream", invitation_id)
+    s.commit()
+    return u
+
+
+def test_list_camera_guests(env):
+    c, h = env["c"], env["hdr"]
+    g = _guest(env, 87, "guest1")
+    r = c.get("/camera-overview/87/guests", headers=h(env["admin"]))
+    assert r.status_code == 200
+    assert [(x["user_id"], x["username"], x["level"], x["invitation_id"]) for x in r.json()] == \
+        [(g.id, "guest1", "photos_stream", 9)]
+    assert c.get("/camera-overview/87/guests", headers=h(env["rmgr"])).status_code == 403
+
+
+def test_revoke_camera_guest_removes_link_rows_and_survives_sync(env):
+    from models import CameraAccess, GuestGrant
+    from permissions.sync import reconcile
+    s, c, h = env["s"], env["c"], env["hdr"]
+    g = _guest(env, 87, "guest2")
+    r = c.delete(f"/camera-overview/87/guests/{g.id}", headers=h(env["admin"]))
+    assert r.status_code == 200 and r.json() == {"ok": True, "removed_access_rows": 1}
+    assert s.query(CameraAccess).filter_by(camera_id=87, user_id=g.id).count() == 0
+    reconcile(s); s.commit()
+    assert s.query(GuestGrant).filter(GuestGrant.camera_id == 87, GuestGrant.user_id == g.id,
+                                      GuestGrant.revoked_at.is_(None)).count() == 0
+
+
+def test_revoke_camera_guest_orgless_direct_row(env):
+    from models import CameraAccess
+    s, c, h = env["s"], env["c"], env["hdr"]
+    g = _guest(env, 88, "guest3", invitation_id=None)  # 沒有組織的帳號＋直接分享列，也是訪客
+    r = c.delete(f"/camera-overview/88/guests/{g.id}", headers=h(env["admin"]))
+    assert r.status_code == 200 and r.json()["removed_access_rows"] == 1
+    assert s.query(CameraAccess).filter_by(camera_id=88, user_id=g.id).count() == 0
+
+
+def test_revoke_camera_guest_404_and_403(env):
+    c, h = env["c"], env["hdr"]
+    g = _guest(env, 87, "guest4")
+    assert c.delete(f"/camera-overview/87/guests/{g.id}", headers=h(env["rmgr"])).status_code == 403
+    assert c.delete("/camera-overview/87/guests/99999", headers=h(env["admin"])).status_code == 404

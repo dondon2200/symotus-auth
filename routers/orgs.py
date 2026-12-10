@@ -16,8 +16,8 @@ from permissions import org_roles
 from permissions.catalog import CAMERA_ACTIONS, TIER_FORBIDDEN, TIER_LEGACY_ROLE
 from permissions.engine import can, can_manage, can_org, check_user_and_org, member_actions, visible_camera_ids
 from permissions.writes import InvariantError as WritesInvariant
-from permissions.writes import (add_reseller_customer, create_org, get_or_create_admin_org, grant_camera,
-                                revoke_grant, set_ownership)
+from permissions.writes import (active_guest_grant, add_reseller_customer, create_org, get_or_create_admin_org,
+                                grant_camera, revoke_grant, revoke_guest, set_ownership)
 from services.billing_v2 import assert_camera_unlocked
 
 router = APIRouter(prefix="/orgs", tags=["orgs"])
@@ -694,3 +694,43 @@ def camera_overview(db: Session = Depends(get_db), user: User = Depends(get_curr
         _cam(gg.camera_id)["guest_count"] += 1
     orgs = {str(o.id): {"name": o.name, "tier": o.tier} for o in db.query(Organization).all()}
     return {"orgs": orgs, "cameras": [cams[k] for k in sorted(cams)]}
+
+
+def _require_platform_member(db: Session, user: User) -> None:
+    org, _acts = _actor(db, user)
+    if org.tier != "admin":
+        raise HTTPException(403, "只有平台成員可以看相機總覽")
+
+
+@cam_router.get("/camera-overview/{camera_id}/guests")
+def camera_guests(camera_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """這台相機的訪客（透過分享連結或沒有組織的帳號），限平台成員。"""
+    _require_platform_member(db, user)
+    rows = (db.query(GuestGrant, User).join(User, User.id == GuestGrant.user_id)
+            .filter(GuestGrant.camera_id == camera_id, GuestGrant.revoked_at.is_(None))
+            .order_by(GuestGrant.created_at, GuestGrant.id).all())
+    return [{"user_id": u.id, "username": u.username, "full_name": u.full_name, "level": g.level,
+             "invitation_id": g.invitation_id,
+             "created_at": g.created_at.isoformat() if g.created_at else None} for g, u in rows]
+
+
+@cam_router.delete("/camera-overview/{camera_id}/guests/{user_id}")
+def revoke_camera_guest(camera_id: int, user_id: int, db: Session = Depends(get_db),
+                        user: User = Depends(get_current_user)):
+    """撤銷訪客：刪掉推導出這筆訪客授權的舊表列（否則下一輪同步會補回），再撤銷訪客授權。"""
+    _require_platform_member(db, user)
+    gg = active_guest_grant(db, camera_id, user_id)
+    if gg is None:
+        raise HTTPException(404, "這台相機沒有這位訪客")
+    guest = db.get(User, user_id)
+    q = db.query(CameraAccess).filter(CameraAccess.camera_id == camera_id, CameraAccess.user_id == user_id)
+    if guest is not None and guest.org_id is not None:
+        q = q.filter(CameraAccess.invitation_id.isnot(None), CameraAccess.invitation_id != 0)
+    removed = 0
+    for a in q.all():
+        db.delete(a)
+        removed += 1
+    revoke_guest(db, gg, "manual_revoke")
+    log_action(db, user, "guest.revoke", "camera", camera_id, f"user={user_id} rows={removed}")
+    db.commit()
+    return {"ok": True, "removed_access_rows": removed}

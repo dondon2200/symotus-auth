@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from audit import log_action
 from auth import require_role
 from database import get_db
-from models import PermissionDiff, User
+from models import PermissionDiff, PermissionSetting, User
 from permissions import settings as perm_settings
 from permissions.report import visibility_report
 from permissions.sync import reconcile
@@ -22,8 +22,13 @@ class EngineBody(BaseModel):
 
 
 @router.get("/engine")
-def get_engine(_: User = Depends(ADMIN)):
-    return {"mode": perm_settings.get_engine_mode(), "modes": list(perm_settings.ENGINE_MODES)}
+def get_engine(db: Session = Depends(get_db), _: User = Depends(ADMIN)):
+    row = db.get(PermissionSetting, perm_settings.ENGINE_KEY)
+    by = db.get(User, row.updated_by) if row is not None and row.updated_by else None
+    return {"mode": perm_settings.get_engine_mode(), "modes": list(perm_settings.ENGINE_MODES),
+            "updated_at": row.updated_at.isoformat() if row is not None and row.updated_at else None,
+            "updated_by": row.updated_by if row is not None else None,
+            "updated_by_name": by.username if by is not None else None}
 
 
 @router.put("/engine")
