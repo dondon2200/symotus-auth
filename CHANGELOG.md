@@ -7,6 +7,13 @@
 ## [Unreleased]
 
 ### Added
+- **組織制權限子專案 4A：組織與職務管理後端**（2026-12-10，`permissions/{catalog,org_roles,engine,sync,writes}.py`、`routers/{orgs,auth,me_permissions}.py`、`models.py`、`main.py`）
+  - 每個組織各自一份職務（`org_job_roles`、`org_job_role_actions`），可新增、刪除、改權限；新增動作 `roles`（職務管理）。帳號以 `users.job_role_id` 指向自己組織的職務
+  - 新 API `/orgs`：組織、職務、成員（建立帳號／改職務／停用／移動）、組織邀請、授權、客戶關係；`PUT /camera-ownership/{id}`、`GET /camera-overview`
+  - 透過 API 寫入的授權標記 `camera_grants.source='manual'`，舊表同步不新增、不更新、不撤銷，也不據此補回客戶關係；換相機歸屬會撤銷舊二房東的授權（`ownership_changed`）
+  - 啟動時回填：每個組織複製職務、補 `users.job_role_id`；判斷結果與上線前相同（正式庫已確認無層級禁止動作被設為允許）
+  - 暫時防護：平台組織只能指派全權職務、二房東組織只能指派含管理員全部權限的職務（舊閘門仍只看 `users.role`），程式標「暫時防護（子專案 4A I1）」，舊閘門改走 engine 後移除
+  - 計畫：symotus-frontend `docs/superpowers/plans/2026-12-10-org-permission-subproject4a-backend.md`；測試：`tests/test_org_roles.py`、`tests/test_orgs_api.py`、`tests/test_org_invite_register.py`、`tests/test_org_role_guard.py`
 - **帳號旗標 `jobs_view_all`：可讀取全部縮時影片**（2026-10-26，`models.py`、`auth.py`、`routers/{admin,auth,jobs}.py`）
   - 開著的帳號在 `GET /jobs`、`GET /jobs/gdrive`、`GET /jobs/gdrive/{id}`、`POST /jobs/share` 看得到／可分享所有人的任務；`PUT/DELETE /jobs/{id}`、`POST(resume)/DELETE /jobs/gdrive/{id}` 不放寬，仍只有擁有者或 symotus_admin
   - `routers/jobs.py` 把讀路徑抽成 `_scope_for_read()`（admin 或旗標看全部），`_scope_to_user()` 只管寫入
