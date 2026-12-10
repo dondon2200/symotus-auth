@@ -305,17 +305,19 @@ def _assignable_role(db: Session, user: User, org_id: int, role_id: int) -> OrgJ
     return r
 
 
-def _sync_camera_binding(db: Session, m: User, org: Organization) -> None:
+def _sync_camera_binding(db: Session, m: User, org: Organization, from_tier: str | None = None) -> None:
     """Camera Backend 綁定跟著組織層級走。
-    平台成員沿用既有啟用中平台成員的綁定（才看得到相機）；離開平台就清掉，
-    避免前平台帳號仍能以平台身分取得 Camera Backend token。"""
+    平台成員沿用既有啟用中平台成員的綁定（才看得到相機）；只有「從平台移出」才清掉，
+    避免前平台帳號仍能以平台身分取得 Camera Backend token。
+    非平台組織之間移動不動綁定（那是 reseller／終端使用者自己的綁定）。
+    from_tier：來源組織層級；新增成員時為 None。"""
     if org.tier == "admin":
         src = (db.query(User).filter(User.org_id == org.id, User.id != m.id,
                                      User.camera_email.isnot(None),
                                      User.is_active.is_(True)).order_by(User.id).first())
         if src is not None:
             m.camera_email, m.camera_user_id = src.camera_email, src.camera_user_id
-    else:
+    elif from_tier == "admin":
         m.camera_email, m.camera_user_id = None, None
 
 
@@ -410,8 +412,10 @@ def transfer_member(org_id: int, user_id: int, body: MemberPatch, db: Session = 
     # 只有平台管理員能呼叫，搬移本身是平台的特權，所以不需要像新增／改職務那樣檢查越權
     role = _role_or_404(db, org_id, body.job_role_id)
     from_org = m.org_id
+    src_org = db.get(Organization, from_org) if from_org else None
+    from_tier = src_org.tier if src_org else None
     _invariant(db, org_roles.assign_member, m, target, role)
-    _sync_camera_binding(db, m, target)
+    _sync_camera_binding(db, m, target, from_tier)
     log_action(db, user, "member.transfer", "user", m.id, f"org {from_org} -> {target.id} role={role.name}")
     db.commit()
     return _member_out(db, m)

@@ -328,6 +328,22 @@ def test_transfer_into_platform_copies_camera_binding(env):
     assert (u.role, u.camera_email, u.camera_user_id) == ("symotus_admin", "admin@timelapse.com", 1)
 
 
+def test_transfer_between_non_platform_orgs_keeps_camera_binding(env):
+    """平台把 reseller 成員移到另一個 reseller 組織，不能清掉他自己的 Camera Backend 綁定。"""
+    c, h, s, rs = env["c"], env["hdr"], env["s"], env["rs"]
+    rs2 = create_org(s, "AnotherReseller", "reseller"); s.commit()
+    c.post(f"/orgs/{rs.id}/members", headers=h(env["rmgr"]), json={
+        "username": "rmover", "email": "rm@x.com", "password": "Kx7p2Qm9tR",
+        "job_role_id": _role_id(env, rs, "業務")})
+    u = s.query(User).filter_by(username="rmover").one()
+    u.camera_email, u.camera_user_id = "r@x.com", 55; s.commit()
+    r = c.post(f"/orgs/{rs2.id}/members/{u.id}/transfer", json={"job_role_id": _role_id(env, rs2, "管理員")},
+               headers=h(env["admin"]))
+    assert r.status_code == 200
+    u = s.get(User, u.id)
+    assert (u.org_id, u.camera_email, u.camera_user_id) == (rs2.id, "r@x.com", 55)
+
+
 def test_deactivate_revokes_refresh_tokens(env):
     from datetime import datetime, timedelta
     from models import RefreshToken
