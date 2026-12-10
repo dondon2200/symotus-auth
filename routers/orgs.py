@@ -720,6 +720,7 @@ def revoke_camera_guest(camera_id: int, user_id: int, db: Session = Depends(get_
                         user: User = Depends(get_current_user)):
     """撤銷訪客：刪掉推導出這筆訪客授權的舊表列（否則下一輪同步會補回），再撤銷訪客授權。"""
     _require_platform_member(db, user, "只有平台成員可以撤銷訪客")
+    _require_platform(db, user, "grant")  # 寫入動作要職務有 grant，不只是平台成員
     gg = active_guest_grant(db, camera_id, user_id)
     if gg is None:
         raise HTTPException(404, "這台相機沒有這位訪客")

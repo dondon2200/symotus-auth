@@ -762,6 +762,18 @@ def test_revoke_camera_guest_404_and_403(env):
     assert c.delete("/camera-overview/87/guests/99999", headers=h(env["admin"])).status_code == 404
 
 
+def test_revoke_camera_guest_requires_grant_action(env):
+    """平台成員但職務沒有 grant（維運）：可以看訪客清單，不能撤銷。"""
+    from models import CameraAccess
+    s, c, h = env["s"], env["c"], env["hdr"]
+    maint = add_org_member(s, 9, env["plat"], "admin.maintenance")
+    g = _guest(env, 87, "guest5")
+    assert c.get("/camera-overview/87/guests", headers=h(maint)).status_code == 200
+    r = c.delete(f"/camera-overview/87/guests/{g.id}", headers=h(maint))
+    assert r.status_code == 403
+    assert s.query(CameraAccess).filter_by(camera_id=87, user_id=g.id).count() == 1
+
+
 def test_revoke_camera_guest_with_org_keeps_direct_rows(env):
     from models import CameraAccess
     s, c, h = env["s"], env["c"], env["hdr"]
