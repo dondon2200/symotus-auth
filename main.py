@@ -207,6 +207,11 @@ async def startup():
                         "ALTER TABLE users ADD COLUMN IF NOT EXISTS org_id INTEGER",
                         "ALTER TABLE users ADD COLUMN IF NOT EXISTS job_role VARCHAR",
                         "ALTER TABLE camera_invitations ADD COLUMN IF NOT EXISTS org_id INTEGER",
+                        # 子專案 4A：每個組織自己的職務、組織邀請、授權來源
+                        "ALTER TABLE users ADD COLUMN IF NOT EXISTS job_role_id INTEGER",
+                        "ALTER TABLE invite_tokens ADD COLUMN IF NOT EXISTS org_id INTEGER",
+                        "ALTER TABLE invite_tokens ADD COLUMN IF NOT EXISTS job_role_id INTEGER",
+                        "ALTER TABLE camera_grants ADD COLUMN IF NOT EXISTS source VARCHAR NOT NULL DEFAULT 'sync'",
                     ):
                         conn.execute(text(stmt))
                     conn.commit()

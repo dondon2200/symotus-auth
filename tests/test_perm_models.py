@@ -2,7 +2,7 @@
 import pytest
 from sqlalchemy.exc import IntegrityError
 
-from models import Organization, CameraGrant, GuestGrant, PermissionDiff
+from models import Organization, CameraGrant, GuestGrant, PermissionDiff, OrgJobRole, OrgJobRoleAction
 from tests.perm_helpers import make_factory, add_user
 
 
@@ -70,3 +70,33 @@ def test_second_admin_org_rejected(s):
     with pytest.raises(IntegrityError):
         _org(s, "另一個", "admin")
     s.rollback()
+
+
+def test_org_job_role_name_unique_per_org():
+    s = make_factory()()
+    a = Organization(name="A", tier="reseller"); b = Organization(name="B", tier="reseller")
+    s.add_all([a, b]); s.flush()
+    s.add_all([OrgJobRole(org_id=a.id, name="業務"), OrgJobRole(org_id=b.id, name="業務")])
+    s.flush()  # 不同組織同名可以
+    s.add(OrgJobRole(org_id=a.id, name="業務"))
+    with pytest.raises(IntegrityError):
+        s.flush()
+
+
+def test_org_job_role_action_unique():
+    s = make_factory()()
+    o = Organization(name="A", tier="reseller"); s.add(o); s.flush()
+    r = OrgJobRole(org_id=o.id, name="業務"); s.add(r); s.flush()
+    s.add(OrgJobRoleAction(role_id=r.id, action="view")); s.flush()
+    s.add(OrgJobRoleAction(role_id=r.id, action="view"))
+    with pytest.raises(IntegrityError):
+        s.flush()
+
+
+def test_camera_grant_source_defaults_to_sync():
+    s = make_factory()()
+    a = Organization(name="P", tier="admin"); e = Organization(name="E", tier="end_user")
+    s.add_all([a, e]); s.flush()
+    g = CameraGrant(camera_id=1, org_id=e.id, granted_by_org_id=a.id, level="full")
+    s.add(g); s.flush()
+    assert g.source == "sync"

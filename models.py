@@ -27,6 +27,8 @@ class User(Base):
     # 組織制權限（spec 2026-12-02-org-permission-model-design.md）：NULL = 訪客，不屬於任何組織
     org_id = Column(Integer, ForeignKey("organizations.id"), nullable=True, index=True)
     job_role = Column(String, nullable=True)  # 例 reseller.installer；org_id 為 NULL 時也必須是 NULL
+    # 子專案 4A：帳號的職務（指向自己組織的 org_job_roles）。job_role 字串保留到清理階段，只存範本代號
+    job_role_id = Column(Integer, ForeignKey("org_job_roles.id"), nullable=True, index=True)
     reseller_id = Column(Integer, ForeignKey("users.id"), nullable=True)  # end_user -> reseller
     created_by = Column(Integer, ForeignKey("users.id"), nullable=True)
 
@@ -133,6 +135,9 @@ class InviteToken(Base):
     # reseller 邀請時預綁定的 Camera Backend 帳號（讓接受者一登入就能取 camera token、管理相機）
     camera_email = Column(String, nullable=True)
     camera_user_id = Column(Integer, nullable=True)
+    # 子專案 4A：組織邀請。有 org_id 時，註冊後直接成為該組織成員並套用 job_role_id（intended_role 不再使用）
+    org_id = Column(Integer, ForeignKey("organizations.id"), nullable=True)
+    job_role_id = Column(Integer, nullable=True)
     status = Column(String, nullable=False, default="pending")  # pending | accepted | expired | revoked
     expires_at = Column(DateTime, nullable=False)
     accepted_by = Column(Integer, ForeignKey("users.id"), nullable=True)
@@ -548,6 +553,31 @@ class JobRolePermission(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     updated_by = Column(Integer, nullable=True)
 
+class OrgJobRole(Base):
+    """組織自己的職務（子專案 4A）。建組織時從 catalog.JOB_ROLES 範本複製；template_key 記錄來源範本。"""
+    __tablename__ = "org_job_roles"
+    __table_args__ = (UniqueConstraint("org_id", "name", name="uq_org_job_role_name"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    org_id = Column(Integer, ForeignKey("organizations.id"), nullable=False, index=True)
+    name = Column(String, nullable=False)
+    description = Column(String, nullable=True)
+    template_key = Column(String, nullable=True)  # 例 admin.sysadmin；自訂職務為 NULL
+    created_at = Column(DateTime, default=datetime.utcnow)
+    created_by = Column(Integer, nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_by = Column(Integer, nullable=True)
+
+
+class OrgJobRoleAction(Base):
+    """職務允許的動作：有列＝允許。寫入一律走 permissions/org_roles.py。"""
+    __tablename__ = "org_job_role_actions"
+    __table_args__ = (UniqueConstraint("role_id", "action", name="uq_org_job_role_action"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    role_id = Column(Integer, ForeignKey("org_job_roles.id", ondelete="CASCADE"), nullable=False, index=True)
+    action = Column(String, nullable=False)
+
 
 class CameraOwnership(Base):
     """相機的負責代理商（一台一列）。reseller_org_id 為 NULL = admin 直營。"""
@@ -578,6 +608,8 @@ class CameraGrant(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
     revoked_at = Column(DateTime, nullable=True)
     revoke_reason = Column(String, nullable=True)
+    # sync＝由舊表 camera_access 同步產生；manual＝透過組織授權 API 寫入（同步不再碰同一組相機與組織）
+    source = Column(String, nullable=False, default="sync", server_default="sync")
 
 
 class GuestGrant(Base):
