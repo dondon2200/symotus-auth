@@ -59,3 +59,49 @@ def test_register_with_org_invite_whose_role_was_deleted(env):
                                               "password": "Kx7p2Qm9tR", "invite_token": inv.token})
     assert r.status_code == 400
     assert env["s"].query(User).filter_by(username="x1").first() is None
+
+
+# ───────────── 最終審查修補（I3）：單次使用邀請要原子化 ─────────────
+
+def _legacy_invite(s, mgr):
+    inv = InviteToken(reseller_id=mgr.id, intended_role="end_user",
+                      expires_at=datetime.utcnow() + timedelta(days=1))
+    s.add(inv); s.commit()
+    return inv
+
+
+@pytest.mark.parametrize("kind", ["org", "legacy"])
+def test_register_reusing_accepted_invite_is_rejected(env, kind):
+    s = env["s"]
+    inv = _invite(s, env["rs"], env["mgr"], "reseller.sales")[0] if kind == "org" else _legacy_invite(s, env["mgr"])
+    r1 = env["c"].post("/auth/register", json={"username": "first1", "email": "f1@x.com",
+                                               "password": "Kx7p2Qm9tR", "invite_token": inv.token})
+    assert r1.status_code == 200, r1.text
+    r2 = env["c"].post("/auth/register", json={"username": "second1", "email": "s1@x.com",
+                                               "password": "Kx7p2Qm9tR", "invite_token": inv.token})
+    assert r2.status_code == 400
+    assert s.query(User).filter_by(username="second1").first() is None
+
+
+@pytest.mark.parametrize("kind", ["org", "legacy"])
+def test_register_race_invite_accepted_between_read_and_claim(env, monkeypatch, kind):
+    """模擬併發：讀到 pending 之後、條件式更新之前，另一個請求先把邀請用掉 → 400，不建帳號。"""
+    from sqlalchemy import text
+    import routers.auth as auth_mod
+    s = env["s"]
+    inv = _invite(s, env["rs"], env["mgr"], "reseller.sales")[0] if kind == "org" else _legacy_invite(s, env["mgr"])
+    inv_id = inv.id
+    real_hash = auth_mod.hash_password
+
+    def _hash_and_race(pw):
+        # 另一個交易搶先接受同一張邀請並 commit
+        s.execute(text("UPDATE invite_tokens SET status='accepted' WHERE id=:i"), {"i": inv_id})
+        s.commit()
+        return real_hash(pw)
+
+    monkeypatch.setattr(auth_mod, "hash_password", _hash_and_race)
+    r = env["c"].post("/auth/register", json={"username": "racer1", "email": "r1@x.com",
+                                              "password": "Kx7p2Qm9tR", "invite_token": inv.token})
+    assert r.status_code == 400, r.text
+    assert "已被使用" in r.json()["detail"] or "過期" in r.json()["detail"]
+    assert s.query(User).filter_by(username="racer1").first() is None

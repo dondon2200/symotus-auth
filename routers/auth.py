@@ -428,19 +428,34 @@ async def register(body: UserCreateInternal, request: Request, db: Session = Dep
     if existing:
         raise HTTPException(400, "帳號或 Email 已存在")
 
+    hashed = hash_password(body.password)  # 先算好（耗時），再進入寫入
+
+    if invite:
+        # 單次使用邀請：在建帳號的同一個交易裡先以條件式更新「搶下」邀請；
+        # 併發時只有一個請求能把 pending 改成 accepted，其餘一律 400、不建帳號
+        now = datetime.utcnow()
+        claimed = db.query(InviteToken).filter(
+            InviteToken.id == invite.id,
+            InviteToken.status == "pending",
+            InviteToken.expires_at > now,
+        ).update({"status": "accepted", "accepted_at": now}, synchronize_session=False)
+        if claimed != 1:
+            db.rollback()
+            raise HTTPException(400, "邀請連結已被使用或已過期")
+
     # email 統一存小寫，登入以大小寫不敏感比對
     user = User(
         username=body.username,
         email=email,
         full_name=body.full_name,
-        hashed_password=hash_password(body.password),
+        hashed_password=hashed,
         role=body.role if is_internal else (TIER_LEGACY_ROLE[org_invite[0].tier] if org_invite else invite_role),
         is_active=True,
         reseller_id=None if org_invite else (invite.reseller_id if invite else None),
     )
     db.add(user)
+    db.flush()
     if org_invite:
-        db.flush()
         from permissions.org_roles import assign_member, InvariantError
         from routers.orgs import _sync_camera_binding
         try:
@@ -449,8 +464,6 @@ async def register(body: UserCreateInternal, request: Request, db: Session = Dep
             db.rollback()
             raise HTTPException(400, str(e))
         _sync_camera_binding(db, user, org_invite[0])
-    db.commit()
-    db.refresh(user)
 
     # 邀請帶相機 → 建立 camera_access（與 OAuth _oauth_finish 行為一致；同時修掉 email 邀請註冊不掛相機的舊 bug）
     # Task 5：register 不再繼承 invite.camera_email/camera_user_id——公開邀請/內部建帳路徑
@@ -460,9 +473,10 @@ async def register(body: UserCreateInternal, request: Request, db: Session = Dep
             for cam_id in invite.camera_ids:
                 db.add(CameraAccess(camera_id=cam_id, user_id=user.id, granted_by=invite.reseller_id,
                                     invitation_id=0))  # 非邀請連結來源（哨兵，避免撤銷連結時 NULL fallback 誤刪）
-        invite.status = "accepted"; invite.accepted_by = user.id; invite.accepted_at = datetime.utcnow()
-        db.commit()
-        db.refresh(user)
+        # status／accepted_at 已由上面的條件式更新寫入；這裡同步記憶體中的物件並補 accepted_by
+        invite.status = "accepted"; invite.accepted_by = user.id
+    db.commit()  # 帳號、成員資格、camera_access、邀請狀態一次 commit
+    db.refresh(user)
 
     camera_tokens = await get_camera_token(user.id, user.email, user.role, user.camera_email)
     access_token = create_access_token(user, db)
