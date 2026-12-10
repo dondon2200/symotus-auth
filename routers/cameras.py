@@ -15,7 +15,7 @@ import httpx
 
 from datetime import datetime
 from database import get_db
-from models import User, CameraAccess, TechSupportGrant
+from models import User, CameraAccess, Organization, TechSupportGrant
 from auth import get_current_user, to_backend_role
 from audit import log_action
 from policies import level_allows, feature_for_write
@@ -23,6 +23,7 @@ from role_policies import role_allows
 import permissions.settings as perm_settings
 from permissions.gate import perm_gate
 from permissions.engine import visible_camera_ids
+from permissions.writes import set_ownership
 from permissions.scope import (
     allowed_camera_ids, backend_token, platform_camera_token, resolve_serial, serial_from_path,
     nas_path_is_safe,
@@ -508,8 +509,31 @@ async def create_camera(
                     invitation_id=0,  # 非邀請來源（哨兵，避免撤銷連結時 NULL fallback 誤刪）
                 ))
                 db.commit()
+            _claim_ownership_for_pairing(db, current_user, camera_id)
 
     return JSONResponse(status_code=resp.status_code, content=resp_data)
+
+
+def _claim_ownership_for_pairing(db: Session, user: User, camera_id) -> None:
+    """二房東成員配對成功後，立即把相機歸給他的組織（2026-12-11）。
+
+    歸屬原本要等背景同步補上（commit 後至少 1 秒再全量同步）；new 模式下這段空窗內
+    對新相機的設定（配對第一步寫預設方向、第二步取名字）會被閘門擋下。
+    source="sync" 與同步算出的結果相同，之後同步仍可修正；已有 manual 列時 set_ownership 不覆寫。
+    相機已在 Camera Backend 建好，這裡失敗只記 log、不讓配對回錯（否則使用者重試會建出重複相機）。
+    """
+    org_id = getattr(user, "org_id", None)
+    if not org_id:
+        return   # 尚未分到組織（legacy 帳號）：交給背景同步
+    try:
+        org = db.get(Organization, org_id)
+        if org is None or org.tier != "reseller":
+            return
+        if set_ownership(db, int(camera_id), org.id, source="sync", by=user.id):
+            db.commit()
+    except Exception as e:  # noqa: BLE001
+        db.rollback()
+        logger.error("配對後設定相機歸屬失敗 camera=%s user=%s：%s", camera_id, user.id, e)
 
 
 @router.get("/{camera_id:int}")  # :int 轉換器，避免 /projects 等字面路徑被當成 camera_id 而 422
