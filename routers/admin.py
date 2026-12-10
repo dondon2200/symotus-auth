@@ -48,6 +48,9 @@ def create_user(
     email = (body.email or "").strip().casefold()
     if db.query(User).filter(func.lower(User.email) == email).first():
         raise HTTPException(status_code=409, detail="email 已存在")
+    # 從屬關係只有「end_user 掛在 reseller 底下」一層；其他角色帶 reseller_id 沒有任何邏輯會用到
+    if body.reseller_id is not None and body.role != "end_user":
+        raise HTTPException(status_code=422, detail="只有終端使用者可以指定所屬 Reseller")
     # email 統一存小寫，登入以大小寫不敏感比對
     user = User(
         username=body.username,
@@ -285,10 +288,17 @@ def update_user_admin(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     changes = {k: body[k] for k in ("role", "is_active", "reseller_id", "engineering_mode", "jobs_view_all") if k in body}
+    if "role" in body and body["role"] not in ("symotus_admin", "reseller", "end_user"):
+        raise HTTPException(status_code=400, detail="role 僅能是 symotus_admin/reseller/end_user")
+    # 從屬關係只有「end_user 掛在 reseller 底下」一層：以更新後的角色判斷
+    final_role = body.get("role", user.role)
+    if body.get("reseller_id") is not None and final_role != "end_user":
+        raise HTTPException(status_code=400, detail="只有終端使用者可以指定所屬 Reseller")
     if "role" in body:
-        if body["role"] not in ("symotus_admin", "reseller", "end_user"):
-            raise HTTPException(status_code=400, detail="role 僅能是 symotus_admin/reseller/end_user")
         user.role = body["role"]
+        if final_role != "end_user" and user.reseller_id is not None:
+            user.reseller_id = None  # 改成非終端角色時一併解除從屬
+            changes["reseller_id"] = None
     if "is_active" in body:
         user.is_active = body["is_active"]
     if "reseller_id" in body:

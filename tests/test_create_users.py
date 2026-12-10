@@ -193,3 +193,61 @@ def test_admin清單輸出不含camera_email(client, admin, reseller, auth_heade
     r2 = client.get("/admin/users", headers=auth_headers(admin))
     assert r2.status_code == 200
     assert all("camera_email" not in row for row in r2.json())
+
+
+# ── 所屬 Reseller 只給 end_user ───────────────────────────────────────────
+
+@pytest.mark.parametrize("role", ["reseller", "symotus_admin"])
+def test_admin建非end_user帶reseller_id回422(client, admin, reseller, auth_headers, db, role):
+    r = client.post("/admin/users", headers=auth_headers(admin), json={
+        "username": f"bad_{role}", "email": f"bad_{role}@test.com",
+        "password": "secretpw1", "role": role, "reseller_id": reseller.id,
+    })
+    assert r.status_code == 422
+    from models import User
+    assert db.query(User).filter(User.username == f"bad_{role}").first() is None
+
+
+def test_admin建end_user帶reseller_id成功(client, admin, reseller, auth_headers):
+    r = client.post("/admin/users", headers=auth_headers(admin), json={
+        "username": "eu_under_rs", "email": "eu_under_rs@test.com",
+        "password": "secretpw1", "role": "end_user", "reseller_id": reseller.id,
+    })
+    assert r.status_code == 201
+    assert r.json()["reseller_id"] == reseller.id
+
+
+def test_PUT非end_user指定reseller_id回400(client, admin, reseller, make_user, auth_headers, db):
+    other = make_user("rs2", "rs2@test.com", role="reseller")
+    r = client.put(f"/admin/users/{other.id}", headers=auth_headers(admin), json={"reseller_id": reseller.id})
+    assert r.status_code == 400
+    db.refresh(other)
+    assert other.reseller_id is None
+
+
+def test_PUT同時改成reseller又帶reseller_id回400(client, admin, reseller, end_user, auth_headers, db):
+    r = client.put(f"/admin/users/{end_user.id}", headers=auth_headers(admin),
+                   json={"role": "reseller", "reseller_id": reseller.id})
+    assert r.status_code == 400
+    db.refresh(end_user)
+    assert end_user.role == "end_user"
+
+
+def test_PUT把end_user改成reseller自動解除從屬(client, admin, reseller, end_user, auth_headers, db):
+    end_user.reseller_id = reseller.id
+    db.commit()
+    r = client.put(f"/admin/users/{end_user.id}", headers=auth_headers(admin), json={"role": "reseller"})
+    assert r.status_code == 200
+    assert r.json()["role"] == "reseller"
+    assert r.json()["reseller_id"] is None
+
+
+def test_PUT解除非end_user的從屬仍可用(client, admin, reseller, auth_headers):
+    r = client.put(f"/admin/users/{reseller.id}", headers=auth_headers(admin), json={"reseller_id": None})
+    assert r.status_code == 200
+
+
+def test_PUT_end_user指定reseller_id成功(client, admin, reseller, end_user, auth_headers):
+    r = client.put(f"/admin/users/{end_user.id}", headers=auth_headers(admin), json={"reseller_id": reseller.id})
+    assert r.status_code == 200
+    assert r.json()["reseller_id"] == reseller.id
