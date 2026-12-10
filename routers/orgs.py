@@ -3,14 +3,15 @@ from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from audit import log_action
-from auth import get_current_user
+from auth import get_current_user, hash_password
 from database import get_db
-from models import CameraGrant, CameraOwnership, Organization, OrgJobRole, ResellerCustomer, User
+from models import CameraGrant, CameraOwnership, Organization, OrgJobRole, RefreshToken, ResellerCustomer, User
 from permissions import org_roles
-from permissions.catalog import TIER_FORBIDDEN
+from permissions.catalog import TIER_FORBIDDEN, TIER_LEGACY_ROLE
 from permissions.engine import can_manage, check_user_and_org, member_actions
 from permissions.writes import InvariantError as WritesInvariant
 from permissions.writes import add_reseller_customer, create_org
@@ -84,6 +85,12 @@ def _role_name(db: Session, role_id: Optional[int]) -> Optional[str]:
     return r.name if r else None
 
 
+def _member_out(db: Session, m: User) -> dict:
+    return {"id": m.id, "username": m.username, "email": m.email, "full_name": m.full_name,
+            "is_active": bool(m.is_active), "job_role_id": m.job_role_id,
+            "job_role_name": _role_name(db, m.job_role_id)}
+
+
 def _org_row(db: Session, o: Organization) -> dict:
     return {
         "id": o.id, "name": o.name, "tier": o.tier, "status": o.status,
@@ -111,9 +118,7 @@ def get_org(org_id: int, db: Session = Depends(get_db), user: User = Depends(get
     o = _require_visible(db, user, org_id)
     members = db.query(User).filter(User.org_id == o.id).order_by(User.id).all()
     body = _org_row(db, o)
-    body["members"] = [{"id": m.id, "username": m.username, "email": m.email, "full_name": m.full_name,
-                        "is_active": bool(m.is_active), "job_role_id": m.job_role_id,
-                        "job_role_name": _role_name(db, m.job_role_id)} for m in members]
+    body["members"] = [_member_out(db, m) for m in members]
     vis = _visible_org_ids(db, user)
     def _named(ids):
         return [{"id": x.id, "name": x.name} for x in db.query(Organization)
@@ -277,3 +282,125 @@ def delete_job_role(org_id: int, role_id: int, move_to: Optional[int] = None,
                f"org={org_id} name={name} moved={moved} to={move_to}")
     db.commit()
     return {"ok": True, "moved": moved}
+
+
+# ───────────── 成員 ─────────────
+
+MIN_PASSWORD_LENGTH = 8
+
+
+def _member_or_404(db: Session, org_id: int, user_id: int) -> User:
+    m = db.get(User, user_id)
+    if m is None or m.org_id != org_id:
+        raise HTTPException(404, "成員不存在")
+    return m
+
+
+def _assignable_role(db: Session, user: User, org_id: int, role_id: int) -> OrgJobRole:
+    """職務必須屬於該組織，而且不能比操作者自己的權限大。"""
+    r = _role_or_404(db, org_id, role_id)
+    _org, acts = _actor(db, user)
+    if not org_roles.actions_now(db, r.id) <= acts:
+        raise HTTPException(403, "不能指派比自己權限大的職務")
+    return r
+
+
+class MemberCreate(BaseModel):
+    username: str
+    email: str
+    password: str
+    full_name: Optional[str] = None
+    job_role_id: int
+
+
+@router.post("/{org_id}/members", status_code=201)
+def create_member(org_id: int, body: MemberCreate, db: Session = Depends(get_db),
+                  user: User = Depends(get_current_user)):
+    o = _require_manage(db, user, "members", org_id)
+    role = _assignable_role(db, user, org_id, body.job_role_id)
+    username = body.username.strip()
+    email = (body.email or "").strip().casefold()
+    if not username or not email:
+        raise HTTPException(400, "帳號與 Email 不能空白")
+    if len(body.password or "") < MIN_PASSWORD_LENGTH:
+        raise HTTPException(400, f"密碼至少需要 {MIN_PASSWORD_LENGTH} 個字元")
+    if db.query(User).filter(User.username == username).first():
+        raise HTTPException(409, "這個帳號名稱已經被使用")
+    if db.query(User).filter(func.lower(User.email) == email).first():
+        raise HTTPException(409, "這個 Email 已經有帳號，屬於其他組織。要移過來請聯絡平台管理員")
+    m = User(username=username, email=email, full_name=(body.full_name or "").strip() or None,
+             hashed_password=hash_password(body.password), role=TIER_LEGACY_ROLE[o.tier],
+             is_active=True, created_by=user.id)
+    if o.tier == "admin":
+        # 平台成員要綁 Camera Backend 才看得到相機；沿用既有平台成員的綁定
+        src = (db.query(User).filter(User.org_id == o.id, User.camera_email.isnot(None),
+                                     User.is_active.is_(True)).order_by(User.id).first())
+        if src is not None:
+            m.camera_email, m.camera_user_id = src.camera_email, src.camera_user_id
+    db.add(m)
+    db.flush()
+    _invariant(db, org_roles.assign_member, m, o, role)
+    log_action(db, user, "member.create", "user", m.id, f"org={o.id} role={role.name}")
+    db.commit()
+    return _member_out(db, m)
+
+
+class MemberPatch(BaseModel):
+    job_role_id: int
+
+
+@router.patch("/{org_id}/members/{user_id}")
+def patch_member(org_id: int, user_id: int, body: MemberPatch, db: Session = Depends(get_db),
+                 user: User = Depends(get_current_user)):
+    o = _require_manage(db, user, "members", org_id)
+    m = _member_or_404(db, org_id, user_id)
+    role = _assignable_role(db, user, org_id, body.job_role_id)
+    old = _role_name(db, m.job_role_id)
+    _invariant(db, org_roles.assign_member, m, o, role)
+    log_action(db, user, "member.role", "user", m.id, f"org={o.id} {old} -> {role.name}")
+    db.commit()
+    return _member_out(db, m)
+
+
+def _set_active(org_id: int, user_id: int, active: bool, db: Session, user: User) -> dict:
+    _require_manage(db, user, "members", org_id)
+    m = _member_or_404(db, org_id, user_id)
+    _invariant(db, org_roles.set_active, m, active)
+    if not active:
+        # 停用即撤銷所有 refresh token，避免已登入的人繼續換票
+        for t in db.query(RefreshToken).filter(RefreshToken.user_id == m.id,
+                                               RefreshToken.revoked == False).all():  # noqa: E712
+            t.revoked = True
+    log_action(db, user, "member.activate" if active else "member.deactivate", "user", m.id, f"org={org_id}")
+    db.commit()
+    return _member_out(db, m)
+
+
+@router.post("/{org_id}/members/{user_id}/deactivate")
+def deactivate_member(org_id: int, user_id: int, db: Session = Depends(get_db),
+                      user: User = Depends(get_current_user)):
+    return _set_active(org_id, user_id, False, db, user)
+
+
+@router.post("/{org_id}/members/{user_id}/activate")
+def activate_member(org_id: int, user_id: int, db: Session = Depends(get_db),
+                    user: User = Depends(get_current_user)):
+    return _set_active(org_id, user_id, True, db, user)
+
+
+@router.post("/{org_id}/members/{user_id}/transfer")
+def transfer_member(org_id: int, user_id: int, body: MemberPatch, db: Session = Depends(get_db),
+                    user: User = Depends(get_current_user)):
+    org, acts = _actor(db, user)
+    if org.tier != "admin" or "members" not in acts:
+        raise HTTPException(403, "只有平台管理員可以把帳號移到其他組織")
+    target = _get_org_or_404(db, org_id)
+    m = db.get(User, user_id)
+    if m is None:
+        raise HTTPException(404, "帳號不存在")
+    role = _role_or_404(db, org_id, body.job_role_id)
+    from_org = m.org_id
+    _invariant(db, org_roles.assign_member, m, target, role)
+    log_action(db, user, "member.transfer", "user", m.id, f"org {from_org} -> {target.id} role={role.name}")
+    db.commit()
+    return _member_out(db, m)

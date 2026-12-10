@@ -11,7 +11,7 @@ from models import (
     Base, User, CameraAccess, CameraInvitation, AuditLog, FeaturePolicy, RolePolicy,
     Organization, JobRolePermission, CameraOwnership, CameraGrant, GuestGrant,
     ResellerCustomer, PermissionDiff, PermissionSetting,
-    BillingPlanV2, BillingSubscriptionV2, BillingBill, OrgJobRole, OrgJobRoleAction, InviteToken,
+    BillingPlanV2, BillingSubscriptionV2, BillingBill, OrgJobRole, OrgJobRoleAction, InviteToken, RefreshToken,
 )
 
 
@@ -28,7 +28,7 @@ PERM_TABLES = [
     PermissionDiff.__table__, PermissionSetting.__table__,
     # 鎖機判斷（services.billing_v2.locked_camera_ids）會查這幾張
     BillingPlanV2.__table__, BillingSubscriptionV2.__table__, BillingBill.__table__,
-    InviteToken.__table__,
+    InviteToken.__table__, RefreshToken.__table__,
 ]
 
 

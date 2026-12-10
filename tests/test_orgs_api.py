@@ -202,3 +202,92 @@ def test_role_of_other_org_is_404(env):
     r = env["c"].patch(f"/orgs/{env['eu'].id}/job-roles/{rs_role['id']}", json={"name": "x"},
                        headers=env["hdr"](env["admin"]))
     assert r.status_code == 404
+
+
+def _role_id(env, org, name, who="admin"):
+    return next(r["id"] for r in _roles(env, org, who).json()["roles"] if r["name"] == name)
+
+
+def test_create_member_account(env):
+    c, h, rs = env["c"], env["hdr"], env["rs"]
+    r = c.post(f"/orgs/{rs.id}/members", headers=h(env["rmgr"]), json={
+        "username": "vip_installer01", "email": "Installer@Example.com", "password": "Kx7p2Qm9tR",
+        "job_role_id": _role_id(env, rs, "技術安裝")})
+    assert r.status_code == 201
+    u = env["s"].query(User).filter_by(username="vip_installer01").one()
+    assert (u.org_id, u.role, u.email, u.is_active) == (rs.id, "reseller", "installer@example.com", True)
+    assert u.camera_email is None
+
+
+def test_create_member_duplicate_email_message(env):
+    r = env["c"].post(f"/orgs/{env['rs'].id}/members", headers=env["hdr"](env["rmgr"]), json={
+        "username": "new1", "email": "u3@x.com", "password": "Kx7p2Qm9tR",
+        "job_role_id": _role_id(env, env["rs"], "業務")})
+    assert r.status_code == 409 and "其他組織" in r.json()["detail"]
+
+
+def test_create_member_short_password(env):
+    r = env["c"].post(f"/orgs/{env['rs'].id}/members", headers=env["hdr"](env["rmgr"]), json={
+        "username": "new2", "email": "n2@x.com", "password": "short",
+        "job_role_id": _role_id(env, env["rs"], "業務")})
+    assert r.status_code == 400
+
+
+def test_platform_member_copies_camera_binding(env):
+    plat = env["plat"]
+    r = env["c"].post(f"/orgs/{plat.id}/members", headers=env["hdr"](env["admin"]), json={
+        "username": "ops1", "email": "ops1@x.com", "password": "Kx7p2Qm9tR",
+        "job_role_id": _role_id(env, plat, "技術維護")})
+    assert r.status_code == 201
+    u = env["s"].query(User).filter_by(username="ops1").one()
+    assert (u.role, u.camera_email, u.camera_user_id) == ("symotus_admin", "admin@timelapse.com", 1)
+
+
+def test_reseller_adds_member_to_customer_org(env):
+    eu = env["eu"]
+    r = env["c"].post(f"/orgs/{eu.id}/members", headers=env["hdr"](env["rmgr"]), json={
+        "username": "cust2", "email": "c2@x.com", "password": "Kx7p2Qm9tR",
+        "job_role_id": _role_id(env, eu, "唯讀", "rmgr")})
+    assert r.status_code == 201
+    r2 = env["c"].post(f"/orgs/{env['other'].id}/members", headers=env["hdr"](env["rmgr"]), json={
+        "username": "cust3", "email": "c3@x.com", "password": "Kx7p2Qm9tR",
+        "job_role_id": _role_id(env, env["other"], "唯讀")})
+    assert r2.status_code == 403
+
+
+def test_change_member_role_and_last_manager_guard(env):
+    c, h, rs = env["c"], env["hdr"], env["rs"]
+    r = c.patch(f"/orgs/{rs.id}/members/2", json={"job_role_id": _role_id(env, rs, "業務")}, headers=h(env["admin"]))
+    assert r.status_code == 400  # 唯一的管理員不能改成業務
+
+
+def test_deactivate_and_activate(env):
+    c, h, rs, s = env["c"], env["hdr"], env["rs"], env["s"]
+    c.post(f"/orgs/{rs.id}/members", headers=h(env["rmgr"]), json={
+        "username": "temp1", "email": "t1@x.com", "password": "Kx7p2Qm9tR",
+        "job_role_id": _role_id(env, rs, "業務")})
+    uid = s.query(User).filter_by(username="temp1").one().id
+    assert c.post(f"/orgs/{rs.id}/members/{uid}/deactivate", headers=h(env["rmgr"])).status_code == 200
+    assert s.get(User, uid).is_active is False
+    assert c.post(f"/orgs/{rs.id}/members/{uid}/activate", headers=h(env["rmgr"])).status_code == 200
+    assert s.get(User, uid).is_active is True
+    assert c.post(f"/orgs/{rs.id}/members/2/deactivate", headers=h(env["rmgr"])).status_code == 400
+
+
+def test_member_of_other_org_is_404(env):
+    r = env["c"].post(f"/orgs/{env['rs'].id}/members/3/deactivate", headers=env["hdr"](env["admin"]))
+    assert r.status_code == 404
+
+
+def test_transfer_platform_only(env):
+    c, h, s = env["c"], env["hdr"], env["s"]
+    c.post(f"/orgs/{env['rs'].id}/members", headers=h(env["rmgr"]), json={
+        "username": "mover", "email": "mv@x.com", "password": "Kx7p2Qm9tR",
+        "job_role_id": _role_id(env, env["rs"], "業務")})
+    uid = s.query(User).filter_by(username="mover").one().id
+    body = {"job_role_id": _role_id(env, env["eu"], "唯讀")}
+    assert c.post(f"/orgs/{env['eu'].id}/members/{uid}/transfer", json=body, headers=h(env["rmgr"])).status_code == 403
+    r = c.post(f"/orgs/{env['eu'].id}/members/{uid}/transfer", json=body, headers=h(env["admin"]))
+    assert r.status_code == 200
+    u = s.get(User, uid)
+    assert (u.org_id, u.role) == (env["eu"].id, "end_user")
