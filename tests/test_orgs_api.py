@@ -696,3 +696,11 @@ def test_cannot_manage_stronger_member(env):
     weak_role = s.get(OrgJobRole, weak.job_role_id)
     org_roles.update_role(s, weak_role, actions=["view"]); s.commit()
     assert c.post(f"/orgs/{rs.id}/members/{weak.id}/deactivate", headers=h(u)).status_code == 200
+
+
+def test_job_roles_list_has_assignable_flag(env):
+    """職務清單每筆帶 assignable（暫時防護 4A I1，前端下拉用）。"""
+    c, h, rs = env["c"], env["hdr"], env["rs"]
+    body = c.get(f"/orgs/{rs.id}/job-roles", headers=h(env["admin"])).json()
+    flags = {r["template_key"]: r["assignable"] for r in body["roles"]}
+    assert flags == {"reseller.manager": True, "reseller.sales": False, "reseller.installer": False}

@@ -146,12 +146,17 @@ def _assignable_msg() -> str:
     return "暫時只能指派具備完整管理權限的職務（舊系統權限尚未依職務區分）"
 
 
+def is_assignable_tier_role(db: Session, org: Organization, role: OrgJobRole) -> bool:
+    """暫時防護（子專案 4A I1）：這個職務能不能指派給該組織的成員（前端下拉用同一條規則）。"""
+    required = _tier_required_actions(org)
+    return required is None or required <= actions_now(db, role.id)
+
+
 def assert_assignable_tier_role(db: Session, org: Organization, role: OrgJobRole) -> None:
     """暫時防護（子專案 4A I1）：舊閘門改走 engine 後移除。
     舊閘門與 Camera Backend token 只看 users.role（由組織層級決定），所以平台／二房東組織的成員
     若職務權限較少，仍會拿到整套舊權限。在舊閘門改走 engine 前，這兩種組織只能指派完整管理權限的職務。"""
-    required = _tier_required_actions(org)
-    if required is not None and not required <= actions_now(db, role.id):
+    if not is_assignable_tier_role(db, org, role):
         raise InvariantError(_assignable_msg())
 
 

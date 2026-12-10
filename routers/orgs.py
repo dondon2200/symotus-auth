@@ -213,9 +213,12 @@ def patch_org(org_id: int, body: OrgPatch, db: Session = Depends(get_db),
 # ───────────── 組織職務 ─────────────
 
 def _role_out(db: Session, r: OrgJobRole) -> dict:
+    org = db.get(Organization, r.org_id)
     return {"id": r.id, "name": r.name, "description": r.description, "template_key": r.template_key,
             "actions": sorted(org_roles.actions_now(db, r.id)),
-            "member_count": org_roles.member_count(db, r.id), "locked": org_roles.is_locked(r)}
+            "member_count": org_roles.member_count(db, r.id), "locked": org_roles.is_locked(r),
+            # 暫時防護（子專案 4A I1）：前端下拉只列 assignable 的職務
+            "assignable": org_roles.is_assignable_tier_role(db, org, r)}
 
 
 def _role_or_404(db: Session, org_id: int, role_id: int) -> OrgJobRole:

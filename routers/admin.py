@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from database import get_db
-from models import User, CameraAccess, TechSupportGrant, CameraInvitation, InviteToken, AuditLog, RefreshToken
+from models import Organization, OrgJobRole, User, CameraAccess, TechSupportGrant, CameraInvitation, InviteToken, AuditLog, RefreshToken
 from schemas import UserResponse, TechSupportGrantResponse, AdminUserCreate
 from auth import require_role, decode_token, hash_password
 from audit import log_action
@@ -242,6 +242,12 @@ def list_all_users(
     if not _is_admin(x_service_key, authorization):
         raise HTTPException(status_code=403, detail="Invalid service key")
     users = db.query(User).all()
+    orgs = {o.id: o for o in db.query(Organization).all()}
+    roles = {r.id: r.name for r in db.query(OrgJobRole).all()}
+
+    def _org(u, attr):
+        o = orgs.get(u.org_id) if u.org_id else None
+        return getattr(o, attr) if o else None
     return [{"id": u.id, "username": u.username, "email": u.email,
              "role": u.role,
              "is_active": u.is_active,
@@ -249,7 +255,11 @@ def list_all_users(
              "jobs_view_all": bool(u.jobs_view_all),
              "full_name": u.full_name, "reseller_id": u.reseller_id,
              "has_password": bool(u.hashed_password),
-             "created_at": u.created_at.isoformat() if u.created_at else None} for u in users]
+             "created_at": u.created_at.isoformat() if u.created_at else None,
+             # 子專案 4B-1：帳號清單第二行「組織 · 職務」
+             "org_id": u.org_id, "org_name": _org(u, "name"), "org_tier": _org(u, "tier"),
+             "job_role_id": u.job_role_id,
+             "job_role_name": roles.get(u.job_role_id) if u.job_role_id else None} for u in users]
 
 
 @router.get("/camera-access-all")

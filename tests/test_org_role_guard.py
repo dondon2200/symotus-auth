@@ -76,3 +76,22 @@ def test_delete_move_to_restricted_role_rejected(env):
     c.post(f"/orgs/{rs.id}/members", headers=h(env["rmgr"]), json=_member_body("rs_deputy3", new["id"]))
     r = c.delete(f"/orgs/{rs.id}/job-roles/{new['id']}?move_to={_role_id(env, rs, '業務')}", headers=h(env["rmgr"]))
     assert r.status_code == 400 and "完整管理權限" in r.json()["detail"]
+
+
+def test_is_assignable_tier_role_matches_assert():
+    from permissions.writes import create_org
+    from tests.perm_helpers import make_factory
+    S = make_factory()
+    with S() as s:
+        admin = create_org(s, "平台", "admin")
+        reseller = create_org(s, "二房東", "reseller")
+        eu = create_org(s, "客戶", "end_user")
+        ra = org_roles.seed_org_roles(s, admin)
+        rr = org_roles.seed_org_roles(s, reseller)
+        re = org_roles.seed_org_roles(s, eu)
+        s.commit()
+        assert org_roles.is_assignable_tier_role(s, admin, ra["admin.sysadmin"]) is True
+        assert org_roles.is_assignable_tier_role(s, admin, ra["admin.sales"]) is False
+        assert org_roles.is_assignable_tier_role(s, reseller, rr["reseller.manager"]) is True
+        assert org_roles.is_assignable_tier_role(s, reseller, rr["reseller.installer"]) is False
+        assert org_roles.is_assignable_tier_role(s, eu, re["end_user.viewer"]) is True
