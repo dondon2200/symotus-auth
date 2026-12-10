@@ -1,4 +1,5 @@
 """組織與職務管理 API（子專案 4A）。授權一律用 engine.can_manage／can_org；寫入走 permissions/。"""
+from datetime import datetime, timedelta
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -8,8 +9,9 @@ from sqlalchemy.orm import Session
 
 from audit import log_action
 from auth import get_current_user, hash_password
+from config import settings
 from database import get_db
-from models import CameraGrant, CameraOwnership, Organization, OrgJobRole, RefreshToken, ResellerCustomer, User
+from models import CameraGrant, InviteToken, CameraOwnership, Organization, OrgJobRole, RefreshToken, ResellerCustomer, User
 from permissions import org_roles
 from permissions.catalog import TIER_FORBIDDEN, TIER_LEGACY_ROLE
 from permissions.engine import can_manage, check_user_and_org, member_actions
@@ -419,3 +421,60 @@ def transfer_member(org_id: int, user_id: int, body: MemberPatch, db: Session = 
     log_action(db, user, "member.transfer", "user", m.id, f"org {from_org} -> {target.id} role={role.name}")
     db.commit()
     return _member_out(db, m)
+
+
+class OrgInviteCreate(BaseModel):
+    email: Optional[str] = None
+    job_role_id: int
+    expires_hours: int = 168
+
+
+def _invite_out(db: Session, inv: InviteToken) -> dict:
+    return {"id": inv.id, "token": inv.token, "invite_url": f"{settings.FRONTEND_URL}/invite/{inv.token}",
+            "email": inv.email, "job_role_id": inv.job_role_id, "job_role_name": _role_name(db, inv.job_role_id),
+            "status": inv.status, "expires_at": inv.expires_at.isoformat() if inv.expires_at else None,
+            "created_at": inv.created_at.isoformat() if inv.created_at else None}
+
+
+@router.post("/{org_id}/invites", status_code=201)
+def create_org_invite(org_id: int, body: OrgInviteCreate, db: Session = Depends(get_db),
+                      user: User = Depends(get_current_user)):
+    o = _require_manage(db, user, "members", org_id)
+    role = _assignable_role(db, user, org_id, body.job_role_id)
+    if not 1 <= body.expires_hours <= 720:
+        raise HTTPException(400, "有效期限要在 1 小時到 30 天之間")
+    email = (body.email or "").strip().casefold() or None
+    inv = InviteToken(reseller_id=user.id, org_id=o.id, job_role_id=role.id, email=email,
+                      intended_role=TIER_LEGACY_ROLE[o.tier],
+                      expires_at=datetime.utcnow() + timedelta(hours=body.expires_hours))
+    db.add(inv)
+    db.flush()
+    log_action(db, user, "org_invite.create", "invite_token", inv.id, f"org={o.id} role={role.name} email={email}")
+    db.commit()
+    return _invite_out(db, inv)
+
+
+@router.get("/{org_id}/invites")
+def list_org_invites(org_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    _require_manage(db, user, "members", org_id)
+    now = datetime.utcnow()
+    db.query(InviteToken).filter(InviteToken.org_id == org_id, InviteToken.status == "pending",
+                                 InviteToken.expires_at < now).update({"status": "expired"})
+    db.commit()
+    rows = db.query(InviteToken).filter(InviteToken.org_id == org_id, InviteToken.status == "pending") \
+        .order_by(InviteToken.created_at.desc()).all()
+    return [_invite_out(db, i) for i in rows]
+
+
+@router.delete("/{org_id}/invites/{token}")
+def revoke_org_invite(org_id: int, token: str, db: Session = Depends(get_db),
+                      user: User = Depends(get_current_user)):
+    _require_manage(db, user, "members", org_id)
+    inv = db.query(InviteToken).filter(InviteToken.token == token, InviteToken.org_id == org_id,
+                                       InviteToken.status == "pending").first()
+    if inv is None:
+        raise HTTPException(404, "邀請不存在或已失效")
+    inv.status = "revoked"
+    log_action(db, user, "org_invite.revoke", "invite_token", inv.id, f"org={org_id}")
+    db.commit()
+    return {"ok": True}

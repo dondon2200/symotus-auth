@@ -384,3 +384,24 @@ def test_member_role_escalation_blocked(env):
     ok = c.post(f"/orgs/{rs.id}/members", headers=h(u), json={
         "username": "esc2", "email": "esc2@x.com", "password": "Kx7p2Qm9tR", "job_role_id": sales["id"]})
     assert ok.status_code == 201
+
+
+def test_org_invite_create_list_revoke(env):
+    c, h, rs = env["c"], env["hdr"], env["rs"]
+    r = c.post(f"/orgs/{rs.id}/invites", json={"job_role_id": _role_id(env, rs, "業務")}, headers=h(env["rmgr"]))
+    assert r.status_code == 201
+    inv = r.json()
+    assert inv["invite_url"].endswith(f"/invite/{inv['token']}") and inv["job_role_name"] == "業務"
+    assert [i["token"] for i in c.get(f"/orgs/{rs.id}/invites", headers=h(env["rmgr"])).json()] == [inv["token"]]
+    assert c.delete(f"/orgs/{rs.id}/invites/{inv['token']}", headers=h(env["rmgr"])).status_code == 200
+    assert c.get(f"/orgs/{rs.id}/invites", headers=h(env["rmgr"])).json() == []
+
+
+def test_org_invite_rejects_bad_expiry_and_escalation(env):
+    c, h, plat = env["c"], env["hdr"], env["plat"]
+    r = c.post(f"/orgs/{env['rs'].id}/invites", json={"job_role_id": _role_id(env, env["rs"], "業務"),
+                                                      "expires_hours": 0}, headers=h(env["rmgr"]))
+    assert r.status_code == 400
+    r = c.post(f"/orgs/{plat.id}/invites", json={"job_role_id": _role_id(env, plat, "系統管理員")},
+               headers=h(env["rmgr"]))
+    assert r.status_code == 403

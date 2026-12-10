@@ -14,6 +14,7 @@ from auth import (hash_password, verify_password, create_access_token,
                   to_backend_role)
 from config import settings
 from audit import log_action
+from permissions.catalog import TIER_LEGACY_ROLE
 
 
 CAMERA_BACKEND_URL = "https://user.symotus.com"
@@ -403,6 +404,16 @@ async def register(body: UserCreateInternal, request: Request, db: Session = Dep
         if invite.email and invite.email.strip().casefold() != (body.email or "").strip().casefold():
             raise HTTPException(400, "此邀請連結限定特定 Email 使用")
 
+    # 子專案 4A：組織邀請 → 註冊後直接成為該組織成員（先驗證，避免建了帳號才失敗）
+    org_invite = None
+    if invite and invite.org_id:
+        from models import Organization, OrgJobRole
+        inv_org = db.get(Organization, invite.org_id)
+        inv_role = db.get(OrgJobRole, invite.job_role_id) if invite.job_role_id else None
+        if inv_org is None or inv_org.status != "active" or inv_role is None or inv_role.org_id != inv_org.id:
+            raise HTTPException(400, "邀請的組織或職務已不存在，請向邀請人索取新的連結")
+        org_invite = (inv_org, inv_role)
+
     # 公開邀請路徑：角色依邀請指定（「reseller」需發邀請者為 platform admin）
     invite_role = "end_user"
     if invite and invite.intended_role == "reseller":
@@ -423,11 +434,21 @@ async def register(body: UserCreateInternal, request: Request, db: Session = Dep
         email=email,
         full_name=body.full_name,
         hashed_password=hash_password(body.password),
-        role=body.role if is_internal else invite_role,
+        role=body.role if is_internal else (TIER_LEGACY_ROLE[org_invite[0].tier] if org_invite else invite_role),
         is_active=True,
-        reseller_id=invite.reseller_id if invite else None,
+        reseller_id=None if org_invite else (invite.reseller_id if invite else None),
     )
     db.add(user)
+    if org_invite:
+        db.flush()
+        from permissions.org_roles import assign_member, InvariantError
+        from routers.orgs import _sync_camera_binding
+        try:
+            assign_member(db, user, org_invite[0], org_invite[1])
+        except InvariantError as e:
+            db.rollback()
+            raise HTTPException(400, str(e))
+        _sync_camera_binding(db, user, org_invite[0])
     db.commit()
     db.refresh(user)
 

@@ -1,0 +1,61 @@
+"""子專案 4A：用組織邀請連結註冊，直接成為該組織成員。"""
+from datetime import datetime, timedelta
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+import permissions.settings as ps
+from database import get_db
+from models import InviteToken, RefreshToken, User
+from permissions import org_roles
+from permissions.catalog import invalidate_role_actions_cache, seed_job_role_permissions
+from permissions.writes import create_org
+from routers.auth import router as auth_router
+from tests.perm_helpers import add_org_member, make_factory
+
+
+@pytest.fixture()
+def env(monkeypatch):
+    factory = make_factory()
+    s = factory()
+    RefreshToken.__table__.create(bind=s.get_bind(), checkfirst=True)
+    monkeypatch.setattr(ps, "session_factory", factory)
+    monkeypatch.setattr("routers.auth._rate_limit", lambda *a, **k: None)
+    ps.invalidate(); invalidate_role_actions_cache(); org_roles.invalidate_cache()
+    seed_job_role_permissions(s)
+    rs = create_org(s, "Customervip", "reseller"); s.commit()
+    mgr = add_org_member(s, 2, rs, "reseller.manager")
+    app = FastAPI(); app.include_router(auth_router)
+    app.dependency_overrides[get_db] = lambda: s
+    with patch("routers.auth.get_camera_token", new=AsyncMock(return_value={})), TestClient(app) as c:
+        yield dict(s=s, c=c, rs=rs, mgr=mgr)
+    s.close(); ps.invalidate()
+
+
+def _invite(s, org, mgr, role_key, **kw):
+    role = org_roles.seed_org_roles(s, org)[role_key]
+    inv = InviteToken(reseller_id=mgr.id, org_id=org.id, job_role_id=role.id, intended_role="end_user",
+                      expires_at=datetime.utcnow() + timedelta(days=1), **kw)
+    s.add(inv); s.commit()
+    return inv, role
+
+
+def test_register_with_org_invite_joins_org(env):
+    inv, role = _invite(env["s"], env["rs"], env["mgr"], "reseller.sales")
+    r = env["c"].post("/auth/register", json={"username": "newsales", "email": "ns@x.com",
+                                              "password": "Kx7p2Qm9tR", "invite_token": inv.token})
+    assert r.status_code == 200, r.text
+    u = env["s"].query(User).filter_by(username="newsales").one()
+    assert (u.org_id, u.job_role_id, u.role, u.reseller_id) == (env["rs"].id, role.id, "reseller", None)
+    assert env["s"].get(InviteToken, inv.id).status == "accepted"
+
+
+def test_register_with_org_invite_whose_role_was_deleted(env):
+    inv, role = _invite(env["s"], env["rs"], env["mgr"], "reseller.sales")
+    inv.job_role_id = 999999; env["s"].commit()
+    r = env["c"].post("/auth/register", json={"username": "x1", "email": "x1@x.com",
+                                              "password": "Kx7p2Qm9tR", "invite_token": inv.token})
+    assert r.status_code == 400
+    assert env["s"].query(User).filter_by(username="x1").first() is None
