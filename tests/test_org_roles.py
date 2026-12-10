@@ -96,3 +96,17 @@ def test_member_actions_rejects_role_of_other_org(s):
     rb = org_roles.seed_org_roles(s, b)
     u = add_user(s, 12, "reseller"); u.org_id, u.job_role_id = a.id, rb["reseller.manager"].id; s.commit()
     assert member_actions(s, u, a) is None
+
+
+def test_role_action_set_falls_back_when_cache_snapshot_lacks_role(s):
+    """快取在 seed 之後、commit 之前被重建時會缺新職務；查不到要回頭直接查表。"""
+    import time
+    o = create_org(s, "新代理商", "reseller")
+    s.commit()
+    role = s.query(OrgJobRole).filter_by(org_id=o.id).first()
+    expected = org_roles.actions_now(s, role.id)
+    assert expected
+    org_roles._cache["map"] = {}
+    org_roles._cache["at"] = time.time()
+    assert org_roles.role_action_set(s, role.id) == expected
+    assert org_roles._cache["map"][role.id] == expected

@@ -42,7 +42,13 @@ def role_action_set(db: Session, role_id: int) -> frozenset:
             m.setdefault(r.role_id, set()).add(r.action)
         _cache["map"] = {k: frozenset(v) for k, v in m.items()}
         _cache["at"] = now
-    return _cache["map"].get(role_id, frozenset())
+    got = _cache["map"].get(role_id)
+    if got is None:
+        # 快取快照可能在 commit 前建立而缺新職務（含多 worker）：回頭直接查表並補進快取
+        got = actions_now(db, role_id)
+        if got:
+            _cache["map"][role_id] = got
+    return got
 
 
 def _write_actions(db: Session, role: OrgJobRole, actions) -> None:
