@@ -447,13 +447,15 @@ async def shutdown():
         logger.warning(f"shutdown_gdrive_jobs: {e}")
 
 
-from routers import auth, invites, users, support, admin, jobs, cameras, line_webhook, invitations, public_camera, billing, line_bind, role_policy_api, access_requests, permission_admin, me_permissions
+from routers import auth, invites, users, support, admin, jobs, cameras, line_webhook, invitations, public_camera, billing, line_bind, role_policy_api, access_requests, permission_admin, me_permissions, orgs
 app.include_router(auth.router)
 app.include_router(invites.router)
 app.include_router(users.router)
 app.include_router(users.users_router)
 app.include_router(support.router)
 app.include_router(permission_admin.router)
+app.include_router(orgs.router)      # /orgs：組織與職務管理（子專案 4A）
+app.include_router(orgs.cam_router)  # /camera-ownership、/camera-overview；不在 /cameras 前綴下
 app.include_router(admin.router)
 app.include_router(role_policy_api.router)
 app.include_router(me_permissions.router)  # /me/permissions；與 /role-policies/me 不相交
