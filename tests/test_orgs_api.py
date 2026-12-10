@@ -442,3 +442,71 @@ def test_customer_link_platform_only_and_blocked_by_active_grants(env):
     c.post(f"/orgs/{other.id}/grants", json={"camera_id": 90, "level": "full"}, headers=h(env["rmgr"]))
     r = c.delete(f"/orgs/{rs.id}/customers/{other.id}", headers=h(env["admin"]))
     assert r.status_code == 400 and "撤銷" in r.json()["detail"]
+
+
+def test_removed_customer_not_restored_by_sync(env):
+    """舊表有 reseller→end_user 的 camera_access：API 撤銷授權並移除客戶關係後，同步不能把客戶關係補回來。"""
+    from permissions.sync import reconcile
+    from tests.perm_helpers import add_access
+    s, c, h, rs, eu = env["s"], env["c"], env["hdr"], env["rs"], env["eu"]
+    add_access(s, 95, env["rmgr"], env["rmgr"].id, "full")      # 二房東自我配對 95
+    add_access(s, 95, env["emgr"], env["rmgr"].id, "full")      # 二房東授權 95 給客戶
+    reconcile(s)
+    g = s.query(CameraGrant).filter_by(camera_id=95, org_id=eu.id, revoked_at=None).one()
+    assert g.source == "sync"
+    assert c.delete(f"/orgs/{eu.id}/grants/{g.id}", headers=h(env["rmgr"])).status_code == 200
+    assert c.delete(f"/orgs/{rs.id}/customers/{eu.id}", headers=h(env["admin"])).status_code == 200
+    reconcile(s)
+    assert s.query(ResellerCustomer).filter_by(reseller_org_id=rs.id, end_user_org_id=eu.id).first() is None
+
+
+@pytest.mark.parametrize("new_owner", ["other_reseller", "platform"])
+def test_ownership_change_revokes_old_reseller_grants(env, new_owner):
+    """換負責二房東（或收回平台直營）時，舊二房東發出的授權一律撤銷，客戶不再看得到。"""
+    from permissions.engine import can
+    s, c, h, rs, eu = env["s"], env["c"], env["hdr"], env["rs"], env["eu"]
+    rs2 = create_org(s, "NewReseller", "reseller"); s.commit()
+    c.put("/camera-ownership/96", json={"reseller_org_id": rs.id}, headers=h(env["admin"]))
+    gid = c.post(f"/orgs/{eu.id}/grants", json={"camera_id": 96, "level": "full"},
+                 headers=h(env["rmgr"])).json()["id"]
+    assert can(s, env["emgr"], "view", 96).allowed
+    target = rs2.id if new_owner == "other_reseller" else None
+    r = c.put("/camera-ownership/96", json={"reseller_org_id": target}, headers=h(env["admin"]))
+    assert r.status_code == 200 and r.json()["revoked_grants"] == 1
+    s.expire_all()
+    g = s.get(CameraGrant, gid)
+    assert g.revoked_at is not None and g.revoke_reason == "ownership_changed" and g.source == "manual"
+    assert not can(s, env["emgr"], "view", 96).allowed
+
+
+def test_ownership_change_keeps_platform_grants(env):
+    s, c, h, rs, eu = env["s"], env["c"], env["hdr"], env["rs"], env["eu"]
+    gid = c.post(f"/orgs/{eu.id}/grants", json={"camera_id": 97, "level": "full"},
+                 headers=h(env["admin"])).json()["id"]
+    r = c.put("/camera-ownership/97", json={"reseller_org_id": rs.id}, headers=h(env["admin"]))
+    assert r.status_code == 200 and r.json()["revoked_grants"] == 0
+    assert s.get(CameraGrant, gid).revoked_at is None
+
+
+def test_grant_refused_for_locked_camera(env):
+    """計費鎖定的相機，二房東不能再授權出去（平台管理員豁免）。"""
+    from datetime import date
+    from models import BillingPlanV2, BillingSubscriptionV2
+    from services.billing_v2 import invalidate_lock_cache
+    s, c, h, rs, eu = env["s"], env["c"], env["hdr"], env["rs"], env["eu"]
+    c.put("/camera-ownership/98", json={"reseller_org_id": rs.id}, headers=h(env["admin"]))
+    plan = BillingPlanV2(name="月", term="monthly", cycle="monthly", price=1)
+    s.add(plan); s.commit()
+    s.add(BillingSubscriptionV2(
+        camera_id=98, camera_name="cam", camera_serial="SER98", customer_id=env["rmgr"].id, plan_id=plan.id,
+        plan_name="月", term="monthly", cycle="monthly", price=1, start_date=date(2026, 8, 1),
+        anchor_day=1, term_start=date(2026, 8, 1), status="suspended"))
+    s.commit()
+    invalidate_lock_cache()
+    try:
+        r = c.post(f"/orgs/{eu.id}/grants", json={"camera_id": 98, "level": "full"}, headers=h(env["rmgr"]))
+        assert r.status_code == 403 and r.json()["detail"]["code"] == "CAMERA_LOCKED"
+        ok = c.post(f"/orgs/{eu.id}/grants", json={"camera_id": 98, "level": "full"}, headers=h(env["admin"]))
+        assert ok.status_code == 201
+    finally:
+        invalidate_lock_cache()

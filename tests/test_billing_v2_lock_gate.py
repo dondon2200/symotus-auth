@@ -155,6 +155,8 @@ def test_開機通知只推admin(db, world):
 # ── 路由盤點：新端點沒登記就失敗 ──
 
 # 路徑含 {camera_id} 的端點中，刻意不加閘門的（附理由）
+# 注意：camera_id 放在 body 的端點（例如 POST /orgs/{org_id}/grants）不會被這份盤點掃到，
+# 必須在端點內自己呼叫 assert_camera_unlocked。
 EXEMPT = {
     ("/cameras/{camera_id}/notify-unsubscribe", "POST"): "退訂只會減少推播，鎖定時也應允許",
     ("/cameras/{camera_id}/notify-status", "GET"): "只回訂閱狀態，不含相機資料",

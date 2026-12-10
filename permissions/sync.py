@@ -233,6 +233,10 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
     want_customers: set = set()
     frozen_grants: set = set()   # (camera_id, org_id)：涉及不符帳號，不新增也不撤銷
     frozen_guests: set = set()   # (camera_id, user_id)
+    # 子專案 4A：被組織授權 API 動過的（相機, 組織）由 API 全權管理，同步不新增、不更新、不撤銷，
+    # 也不因這些舊列補回客戶關係（否則 API 撤銷授權並移除客戶關係後，下一輪同步又會加回來）
+    manual_keys = {(g.camera_id, g.org_id) for g in
+                   db.query(CameraGrant).filter(CameraGrant.source == "manual").all()}
     for a in accesses:
         if a.granted_by == a.user_id:
             # end_user 自配對的舊列：新架構沒有對應，改由 admin 組織授權同等級，讓可見相機不變（§9）
@@ -272,7 +276,8 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
                 r.conflicts.append(Conflict("granter_not_owner", a.camera_id, u.id, f"{g.username} → {u.username}"))
                 continue
             granter_org = g.org_id
-            want_customers.add((g.org_id, u.org_id))
+            if (a.camera_id, u.org_id) not in manual_keys:
+                want_customers.add((g.org_id, u.org_id))
         else:
             r.conflicts.append(Conflict("end_user_reshare", a.camera_id, u.id, f"{g.username} → {u.username}"))
             continue
@@ -291,9 +296,6 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
         if add_reseller_customer(db, reseller_org, eu_org):
             r.customers_added += 1
 
-    # 子專案 4A：被組織授權 API 動過的（相機, 組織）由 API 全權管理，同步不新增、不更新、不撤銷
-    manual_keys = {(g.camera_id, g.org_id) for g in
-                   db.query(CameraGrant).filter(CameraGrant.source == "manual").all()}
     active = {(g.camera_id, g.org_id): g for g in
               db.query(CameraGrant).filter(CameraGrant.revoked_at.is_(None)).all()}
     for (cam, org_id), (level, granter_org) in sorted(want_grants.items()):

@@ -16,7 +16,9 @@ from permissions import org_roles
 from permissions.catalog import TIER_FORBIDDEN, TIER_LEGACY_ROLE
 from permissions.engine import can_manage, can_org, check_user_and_org, member_actions
 from permissions.writes import InvariantError as WritesInvariant
-from permissions.writes import add_reseller_customer, create_org, grant_camera, revoke_grant, set_ownership
+from permissions.writes import (add_reseller_customer, create_org, get_or_create_admin_org, grant_camera,
+                                revoke_grant, set_ownership)
+from services.billing_v2 import assert_camera_unlocked
 
 router = APIRouter(prefix="/orgs", tags=["orgs"])
 cam_router = APIRouter(tags=["orgs"])
@@ -500,6 +502,9 @@ def create_grant(org_id: int, body: GrantCreate, db: Session = Depends(get_db),
     d = can_org(db, user, "grant", target_org_id=org_id, camera_id=body.camera_id)
     if not d.allowed:
         raise HTTPException(403, _GRANT_DENY.get(d.reason, _DENY_MSG.get(d.reason, "沒有授權權限")))
+    # 計費 v2：鎖定的相機不可再授權出去（與舊 /users 分配相機一致；平台管理員豁免）。
+    # camera_id 在 body 裡，計費閘門的路由盤點看不到，所以由這裡自己擋。
+    assert_camera_unlocked(db, user, body.camera_id)
     actor_org, _acts = _actor(db, user)
     g = _invariant(db, grant_camera, body.camera_id, org_id, actor_org.id, body.level,
                    created_by=user.id, source="manual")
@@ -577,7 +582,20 @@ def put_ownership(camera_id: int, body: OwnershipBody, db: Session = Depends(get
     prev = db.get(CameraOwnership, camera_id)
     prev_org = prev.reseller_org_id if prev else None
     _invariant(db, set_ownership, camera_id, body.reseller_org_id, source="manual", by=user.id)
-    log_action(db, user, "camera.ownership", "camera", camera_id, f"{prev_org} -> {body.reseller_org_id}")
+    # 主規格不變條件：授權方只能是平台或目前的負責二房東。換手後舊二房東發出的授權一律撤銷，
+    # 並標成 manual，讓舊表同步不再補回（engine 不會再檢查授權方，不撤銷的話舊二房東的客戶會繼續看得到）
+    keep = {get_or_create_admin_org(db).id, body.reseller_org_id}
+    stale = db.query(CameraGrant).filter(CameraGrant.camera_id == camera_id,
+                                         CameraGrant.revoked_at.is_(None)).all()
+    revoked = 0
+    for g in stale:
+        if g.granted_by_org_id in keep:
+            continue
+        g.source = "manual"
+        revoke_grant(db, g, "ownership_changed")
+        revoked += 1
+    log_action(db, user, "camera.ownership", "camera", camera_id,
+               f"{prev_org} -> {body.reseller_org_id} revoked_grants={revoked}")
     db.commit()
     return {"camera_id": camera_id, "reseller_org_id": body.reseller_org_id, "source": "manual",
-            "previous_reseller_org_id": prev_org}
+            "previous_reseller_org_id": prev_org, "revoked_grants": revoked}
