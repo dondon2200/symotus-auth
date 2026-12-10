@@ -118,3 +118,69 @@ def test_grant_to_disabled_customer_denied(w):
     w["s"].commit()
     sales = w["person"](1, w["r1"], "reseller.sales")
     assert can_org(w["s"], sales, "grant", camera_id=CAM, target_org_id=w["eu"].id).reason == "target_disabled"
+
+
+# ---- can_manage（子專案 4A）----
+from permissions.engine import can_manage
+from permissions.org_roles import invalidate_cache as _inv_roles
+from permissions.writes import add_reseller_customer as _add_rc, create_org as _create_org
+from tests.perm_helpers import add_org_member
+
+
+def _env():
+    _inv_roles()
+    s = make_factory()()
+    from permissions.catalog import seed_job_role_permissions, invalidate_role_actions_cache as _ir
+    _ir(); seed_job_role_permissions(s)
+    plat = _create_org(s, "Symotus", "admin")
+    rs = _create_org(s, "代理商", "reseller")
+    eu = _create_org(s, "客戶", "end_user")
+    other = _create_org(s, "別家客戶", "end_user")
+    _add_rc(s, rs.id, eu.id); s.commit()
+    return s, plat, rs, eu, other
+
+
+def test_platform_manages_any_org():
+    s, plat, rs, eu, other = _env()
+    admin = add_org_member(s, 1, plat, "admin.sysadmin")
+    for org in (plat, rs, eu, other):
+        assert can_manage(s, admin, "roles", org.id).allowed
+        assert can_manage(s, admin, "members", org.id).allowed
+
+
+def test_platform_sales_without_members_denied():
+    s, plat, rs, *_ = _env()
+    sales = add_org_member(s, 2, plat, "admin.sales")
+    assert can_manage(s, sales, "members", rs.id).reason == "job_role_denies"
+
+
+def test_reseller_roles_only_own_org():
+    s, plat, rs, eu, other = _env()
+    m = add_org_member(s, 3, rs, "reseller.manager")
+    assert can_manage(s, m, "roles", rs.id).allowed
+    assert can_manage(s, m, "roles", eu.id).reason == "other_org"
+
+
+def test_reseller_members_own_and_customers():
+    s, plat, rs, eu, other = _env()
+    m = add_org_member(s, 4, rs, "reseller.manager")
+    assert can_manage(s, m, "members", rs.id).allowed
+    assert can_manage(s, m, "members", eu.id).allowed
+    assert can_manage(s, m, "members", other.id).reason == "other_org"
+    assert can_manage(s, m, "members", plat.id).reason == "other_org"
+
+
+def test_end_user_manager_own_org_only():
+    s, plat, rs, eu, other = _env()
+    m = add_org_member(s, 5, eu, "end_user.manager")
+    assert can_manage(s, m, "roles", eu.id).allowed
+    assert can_manage(s, m, "members", other.id).reason == "other_org"
+    viewer = add_org_member(s, 6, eu, "end_user.viewer")
+    assert can_manage(s, viewer, "members", eu.id).reason == "job_role_denies"
+
+
+def test_missing_target_and_unknown_action():
+    s, plat, *_ = _env()
+    admin = add_org_member(s, 7, plat, "admin.sysadmin")
+    assert can_manage(s, admin, "roles", 9999).reason == "target_missing"
+    assert not can_manage(s, admin, "billing", plat.id).allowed

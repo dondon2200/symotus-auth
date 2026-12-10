@@ -42,7 +42,8 @@ def test_no_camera_param_omits_cameras(env):
     assert r.status_code == 200
     b = r.json()
     assert "cameras" not in b
-    assert b["org"] == {"id": env["r1"].id, "tier": "reseller", "job_role": "reseller.manager"}
+    assert b["org"] == {"id": env["r1"].id, "tier": "reseller", "job_role": "reseller.manager",
+                        "job_role_id": env["mgr"].job_role_id, "job_role_name": "管理員"}
     assert b["engine_mode"] in ("legacy", "shadow", "new")
     assert "camera.create" in b["role_keys"]
 
@@ -91,3 +92,9 @@ def test_200_cameras_time(env):
     print(f"MEASURED_MS={ms:.0f}")
     assert r.status_code == 200 and len(r.json()["cameras"]) == 200
     assert ms < 2000
+
+
+def test_me_permissions_includes_roles_action(env):
+    body = env["c"].get("/me/permissions", headers=env["hdr"](env["mgr"])).json()
+    assert isinstance(body["org"]["job_role_id"], int)
+    assert "roles" in body["org_actions"]

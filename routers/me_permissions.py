@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 import permissions.settings as perm_settings
 from auth import get_current_user
 from database import get_db
-from models import User
+from models import OrgJobRole, User
 from permissions.catalog import CAMERA_ACTIONS
 from permissions.engine import can, can_org, check_user_and_org, member_actions
 from permissions.role_keys import ROLE_KEYS, role_key_allows
@@ -36,12 +36,15 @@ def my_permissions(camera_id: Optional[int] = Query(None), camera_ids: Optional[
     org, problem = check_user_and_org(db, current_user)
     has_org = not problem and org is not None
     acts = (member_actions(db, current_user, org) or frozenset()) if has_org else frozenset()
+    role = db.get(OrgJobRole, current_user.job_role_id) if has_org and current_user.job_role_id else None
     body = {
         "engine_mode": perm_settings.get_engine_mode(),
-        "org": {"id": org.id, "tier": org.tier, "job_role": current_user.job_role} if has_org else None,
+        "org": {"id": org.id, "tier": org.tier, "job_role": current_user.job_role,
+                "job_role_id": role.id if role else None,
+                "job_role_name": role.name if role else None} if has_org else None,
         # pair／members／billing 不需要目標就能判斷；grant 需要相機與目標組織，這裡只回答「職務有沒有 grant」
         "org_actions": ([a for a in ("pair", "members", "billing") if can_org(db, current_user, a).allowed]
-                        + (["grant"] if "grant" in acts else [])) if has_org else [],
+                        + [a for a in ("grant", "roles") if a in acts]) if has_org else [],
         "role_keys": [k for k in ROLE_KEYS if role_key_allows(db, k, current_user)],
     }
     if ids:

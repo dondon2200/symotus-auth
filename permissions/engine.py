@@ -192,6 +192,37 @@ def can_org(db: Session, user: Optional[User], action: str, *,
     return Decision(True, "ok")
 
 
+MANAGE_ORG_ACTIONS = ("members", "roles")
+
+
+def can_manage(db: Session, user: Optional[User], action: str, target_org_id: int) -> Decision:
+    """能不能管理 target_org 的成員（members）或職務（roles）（子專案 4A 決策 2、8）。
+
+    平台：任何組織。二房東：自己；members 另含自己的客戶組織。客戶：只有自己。"""
+    if action not in MANAGE_ORG_ACTIONS:
+        return _deny(f"unknown_action:{action}")
+    org, problem = check_user_and_org(db, user)
+    if problem:
+        return _deny(problem)
+    if org is None:
+        return _deny("no_org")
+    acts = member_actions(db, user, org)
+    if acts is None:
+        return _deny("job_role_mismatch")
+    if action not in acts:
+        return _deny("job_role_denies")
+    target = db.get(Organization, target_org_id)
+    if target is None:
+        return _deny("target_missing")
+    if org.tier == "admin" or target.id == org.id:
+        return Decision(True, "ok")
+    if (action == "members" and org.tier == "reseller" and target.tier == "end_user"
+            and db.query(ResellerCustomer).filter_by(
+                reseller_org_id=org.id, end_user_org_id=target.id).first()):
+        return Decision(True, "ok")
+    return _deny("other_org")
+
+
 def can_assign_role(db: Session, user: Optional[User], job_role: str, target_org_id: int) -> Decision:
     """能不能把 target_org 的某人指派成 job_role：要有 members 權限、職務層級相符、權限是自己的子集。"""
     d = can_org(db, user, "members", target_org_id=target_org_id)
