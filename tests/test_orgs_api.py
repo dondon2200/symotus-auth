@@ -101,3 +101,22 @@ def test_patch_org_platform_only(env):
     r = c.patch(f"/orgs/{env['eu'].id}", json={"name": "改名", "status": "disabled"}, headers=h(env["admin"]))
     assert r.status_code == 200 and r.json()["status"] == "disabled"
     assert c.patch(f"/orgs/{env['plat'].id}", json={"status": "disabled"}, headers=h(env["admin"])).status_code == 400
+
+
+def test_org_detail_resellers_filtered_by_visibility(env):
+    s, c, h = env["s"], env["c"], env["hdr"]
+    rs2 = create_org(s, "OtherReseller", "reseller")
+    add_reseller_customer(s, rs2.id, env["eu"].id); s.commit()
+    add_org_member(s, 4, rs2, "reseller.manager")
+    url = f"/orgs/{env['eu'].id}"
+    mine = c.get(url, headers=h(env["rmgr"])).json()["resellers"]
+    assert [r["id"] for r in mine] == [env["rs"].id]
+    plat = c.get(url, headers=h(env["admin"])).json()["resellers"]
+    assert {r["id"] for r in plat} == {env["rs"].id, rs2.id}
+
+
+def test_org_detail_404_for_merged_org(env):
+    s, c, h = env["s"], env["c"], env["hdr"]
+    env["other"].merged_into_id = env["eu"].id
+    s.commit()
+    assert c.get(f"/orgs/{env['other'].id}", headers=h(env["admin"])).status_code == 404

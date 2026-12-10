@@ -25,11 +25,12 @@ _DENY_MSG = {
 }
 
 
-def _invariant(fn, *a, **kw):
-    """呼叫 permissions 寫入函式，把不變條件錯誤轉成 400。"""
+def _invariant(db: Session, fn, *a, **kw):
+    """呼叫 permissions 寫入函式，把不變條件錯誤轉成 400（先 rollback，避免半套寫入殘留）。"""
     try:
-        return fn(*a, **kw)
+        return fn(db, *a, **kw)
     except (org_roles.InvariantError, WritesInvariant) as e:
+        db.rollback()
         raise HTTPException(400, str(e))
 
 
@@ -71,7 +72,10 @@ def _require_visible(db: Session, user: User, org_id: int) -> Organization:
     vis = _visible_org_ids(db, user)
     if vis is not None and org_id not in vis:
         raise HTTPException(404, "組織不存在")
-    return _get_org_or_404(db, org_id)
+    o = _get_org_or_404(db, org_id)
+    if o.merged_into_id is not None:
+        raise HTTPException(404, "組織不存在")
+    return o
 
 
 def _role_name(db: Session, role_id: Optional[int]) -> Optional[str]:
@@ -118,7 +122,8 @@ def get_org(org_id: int, db: Session = Depends(get_db), user: User = Depends(get
                                 .filter(ResellerCustomer.reseller_org_id == o.id).all()])
     body["resellers"] = [{"id": x.id, "name": x.name} for x in db.query(Organization).filter(
         Organization.id.in_([rc.reseller_org_id for rc in db.query(ResellerCustomer)
-                             .filter(ResellerCustomer.end_user_org_id == o.id).all()])).order_by(Organization.name).all()]
+                             .filter(ResellerCustomer.end_user_org_id == o.id).all()])).order_by(Organization.name).all()
+        if vis is None or x.id in vis]
     body["owned_cameras"] = [{"camera_id": r.camera_id, "source": r.source}
                              for r in db.query(CameraOwnership).filter(CameraOwnership.reseller_org_id == o.id)
                              .order_by(CameraOwnership.camera_id).all()]
@@ -146,9 +151,9 @@ def create_org_api(body: OrgCreate, db: Session = Depends(get_db), user: User = 
         raise HTTPException(400, "組織名稱不能空白")
     if "members" not in acts or org.tier == "end_user" or (org.tier == "reseller" and body.tier != "end_user"):
         raise HTTPException(403, "沒有建立這種組織的權限")
-    new = _invariant(create_org, db, name, body.tier, created_by=user.id)
+    new = _invariant(db, create_org, name, body.tier, created_by=user.id)
     if org.tier == "reseller":
-        _invariant(add_reseller_customer, db, org.id, new.id, created_by=user.id)
+        _invariant(db, add_reseller_customer, org.id, new.id, created_by=user.id)
     log_action(db, user, "org.create", "organization", new.id, f"tier={new.tier} name={new.name}")
     db.commit()
     return _org_row(db, new)
