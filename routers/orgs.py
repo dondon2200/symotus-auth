@@ -10,6 +10,7 @@ from auth import get_current_user
 from database import get_db
 from models import CameraGrant, CameraOwnership, Organization, OrgJobRole, ResellerCustomer, User
 from permissions import org_roles
+from permissions.catalog import TIER_FORBIDDEN
 from permissions.engine import can_manage, check_user_and_org, member_actions
 from permissions.writes import InvariantError as WritesInvariant
 from permissions.writes import add_reseller_customer, create_org
@@ -183,3 +184,96 @@ def patch_org(org_id: int, body: OrgPatch, db: Session = Depends(get_db),
     log_action(db, user, "org.update", "organization", o.id, " ".join(changes))
     db.commit()
     return _org_row(db, o)
+
+
+# ───────────── 組織職務 ─────────────
+
+def _role_out(db: Session, r: OrgJobRole) -> dict:
+    return {"id": r.id, "name": r.name, "description": r.description, "template_key": r.template_key,
+            "actions": sorted(org_roles.actions_now(db, r.id)),
+            "member_count": org_roles.member_count(db, r.id), "locked": org_roles.is_locked(r)}
+
+
+def _role_or_404(db: Session, org_id: int, role_id: int) -> OrgJobRole:
+    r = db.get(OrgJobRole, role_id)
+    if r is None or r.org_id != org_id:
+        raise HTTPException(404, "職務不存在")
+    return r
+
+
+@router.get("/{org_id}/job-roles")
+def list_job_roles(org_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    o = _get_org_or_404(db, org_id)
+    # 能管職務或能管成員者可看（成員下拉選單需要）
+    if not (can_manage(db, user, "roles", org_id).allowed or can_manage(db, user, "members", org_id).allowed):
+        raise HTTPException(403, _DENY_MSG["other_org"])
+    roles = db.query(OrgJobRole).filter(OrgJobRole.org_id == o.id).order_by(OrgJobRole.id).all()
+    return {"org_id": o.id, "tier": o.tier, "forbidden": sorted(TIER_FORBIDDEN[o.tier]),
+            "roles": [_role_out(db, r) for r in roles]}
+
+
+class RoleCreate(BaseModel):
+    name: str
+    description: Optional[str] = None
+    copy_from_id: Optional[int] = None
+
+
+@router.post("/{org_id}/job-roles", status_code=201)
+def create_job_role(org_id: int, body: RoleCreate, db: Session = Depends(get_db),
+                    user: User = Depends(get_current_user)):
+    o = _require_manage(db, user, "roles", org_id)
+    _org, acts = _actor(db, user)
+    src = _role_or_404(db, org_id, body.copy_from_id) if body.copy_from_id else None
+    if src is not None and not org_roles.actions_now(db, src.id) <= acts:
+        raise HTTPException(403, "不能複製比自己權限大的職務")
+    r = _invariant(db, org_roles.create_role, o, body.name, description=body.description,
+                   copy_from=src, by=user.id)
+    log_action(db, user, "job_role.create", "org_job_role", r.id,
+               f"org={o.id} name={r.name} copy_from={body.copy_from_id}")
+    db.commit()
+    return _role_out(db, r)
+
+
+class RolePatch(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    actions: Optional[list[str]] = None
+
+
+@router.patch("/{org_id}/job-roles/{role_id}")
+def patch_job_role(org_id: int, role_id: int, body: RolePatch, db: Session = Depends(get_db),
+                   user: User = Depends(get_current_user)):
+    o = _require_manage(db, user, "roles", org_id)
+    r = _role_or_404(db, org_id, role_id)
+    before = org_roles.actions_now(db, r.id)
+    if body.actions is not None:
+        _org, acts = _actor(db, user)
+        # 層級禁止的動作交給 update_role 回 400，這裡只檢查越權（403）
+        added = frozenset(body.actions) - before - frozenset(TIER_FORBIDDEN[o.tier])
+        if not added <= acts:
+            raise HTTPException(403, f"不能加上你自己沒有的權限：{', '.join(sorted(added - acts))}")
+    _invariant(db, org_roles.update_role, r, name=body.name, description=body.description,
+               actions=body.actions, by=user.id)
+    after = org_roles.actions_now(db, r.id)
+    log_action(db, user, "job_role.update", "org_job_role", r.id,
+               f"org={org_id} name={r.name} +{sorted(after - before)} -{sorted(before - after)}")
+    db.commit()
+    return _role_out(db, r)
+
+
+@router.delete("/{org_id}/job-roles/{role_id}")
+def delete_job_role(org_id: int, role_id: int, move_to: Optional[int] = None,
+                    db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    _require_manage(db, user, "roles", org_id)
+    r = _role_or_404(db, org_id, role_id)
+    target = _role_or_404(db, org_id, move_to) if move_to else None
+    if target is not None:
+        _org, acts = _actor(db, user)
+        if not org_roles.actions_now(db, target.id) <= acts:
+            raise HTTPException(403, "不能把成員改成比自己權限大的職務")
+    name = r.name
+    moved = _invariant(db, org_roles.delete_role, r, move_to=target, by=user.id)
+    log_action(db, user, "job_role.delete", "org_job_role", role_id,
+               f"org={org_id} name={name} moved={moved} to={move_to}")
+    db.commit()
+    return {"ok": True, "moved": moved}

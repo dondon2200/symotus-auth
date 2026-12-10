@@ -120,3 +120,85 @@ def test_org_detail_404_for_merged_org(env):
     env["other"].merged_into_id = env["eu"].id
     s.commit()
     assert c.get(f"/orgs/{env['other'].id}", headers=h(env["admin"])).status_code == 404
+
+
+def _roles(env, org, who):
+    return env["c"].get(f"/orgs/{org.id}/job-roles", headers=env["hdr"](env[who]))
+
+
+def test_list_job_roles(env):
+    body = _roles(env, env["rs"], "rmgr").json()
+    assert body["tier"] == "reseller" and body["forbidden"] == ["engineering"]
+    names = [r["name"] for r in body["roles"]]
+    assert names == ["管理員", "業務", "技術安裝"]
+    mgr = body["roles"][0]
+    assert mgr["member_count"] == 1 and mgr["locked"] is False and "roles" in mgr["actions"]
+
+
+def test_reseller_can_list_customer_roles_for_member_dropdown(env):
+    assert _roles(env, env["eu"], "rmgr").status_code == 200
+    assert _roles(env, env["other"], "rmgr").status_code == 403
+
+
+def test_create_role_copy(env):
+    c, h, rs = env["c"], env["hdr"], env["rs"]
+    inst = next(r for r in _roles(env, rs, "rmgr").json()["roles"] if r["name"] == "技術安裝")
+    r = c.post(f"/orgs/{rs.id}/job-roles", json={"name": "巡檢員", "copy_from_id": inst["id"]}, headers=h(env["rmgr"]))
+    assert r.status_code == 201 and set(r.json()["actions"]) == set(inst["actions"])
+    dup = c.post(f"/orgs/{rs.id}/job-roles", json={"name": "巡檢員"}, headers=h(env["rmgr"]))
+    assert dup.status_code == 400
+
+
+def test_reseller_cannot_manage_customer_roles(env):
+    r = env["c"].post(f"/orgs/{env['eu'].id}/job-roles", json={"name": "x"}, headers=env["hdr"](env["rmgr"]))
+    assert r.status_code == 403
+
+
+def test_platform_manages_reseller_roles(env):
+    r = env["c"].post(f"/orgs/{env['rs'].id}/job-roles", json={"name": "平台代建"}, headers=env["hdr"](env["admin"]))
+    assert r.status_code == 201
+
+
+def test_patch_role_actions_no_escalation(env):
+    c, h, eu = env["c"], env["hdr"], env["eu"]
+    viewer = next(r for r in _roles(env, eu, "emgr").json()["roles"] if r["name"] == "唯讀")
+    ok = c.patch(f"/orgs/{eu.id}/job-roles/{viewer['id']}", json={"actions": ["view", "stream", "download"]},
+                 headers=h(env["emgr"]))
+    assert ok.status_code == 200 and "download" in ok.json()["actions"]
+    bad = c.patch(f"/orgs/{eu.id}/job-roles/{viewer['id']}", json={"actions": ["view", "device"]},
+                  headers=h(env["emgr"]))
+    assert bad.status_code == 400  # device 是客戶層級禁止的動作
+
+
+def test_patch_role_escalation_blocked(env):
+    """二房東業務被平台改成有 roles，但自己沒有 device：不能替別的職務加上 device。"""
+    s, c, h, rs = env["s"], env["c"], env["hdr"], env["rs"]
+    sales = next(r for r in _roles(env, rs, "rmgr").json()["roles"] if r["name"] == "業務")
+    c.patch(f"/orgs/{rs.id}/job-roles/{sales['id']}", json={"actions": sales["actions"] + ["roles"]},
+            headers=h(env["admin"]))
+    from permissions.org_roles import assign_member
+    u = User(id=40, username="sales1", email="s1@x.com", role="reseller", is_active=True)
+    s.add(u); s.flush(); assign_member(s, u, rs, s.get(OrgJobRole, sales["id"])); s.commit()
+    custom = c.post(f"/orgs/{rs.id}/job-roles", json={"name": "空白"}, headers=h(u)).json()
+    r = c.patch(f"/orgs/{rs.id}/job-roles/{custom['id']}", json={"actions": ["device"]}, headers=h(u))
+    assert r.status_code == 403
+
+
+def test_delete_role_with_members_needs_move_to(env):
+    s, c, h, rs = env["s"], env["c"], env["hdr"], env["rs"]
+    roles = {r["name"]: r for r in _roles(env, rs, "rmgr").json()["roles"]}
+    from permissions.org_roles import assign_member
+    u = User(id=41, username="inst1", email="i1@x.com", role="reseller", is_active=True)
+    s.add(u); s.flush(); assign_member(s, u, rs, s.get(OrgJobRole, roles["技術安裝"]["id"])); s.commit()
+    r = c.delete(f"/orgs/{rs.id}/job-roles/{roles['技術安裝']['id']}", headers=h(env["rmgr"]))
+    assert r.status_code == 400 and "1 位成員" in r.json()["detail"]
+    r = c.delete(f"/orgs/{rs.id}/job-roles/{roles['技術安裝']['id']}?move_to={roles['業務']['id']}",
+                 headers=h(env["rmgr"]))
+    assert r.status_code == 200 and r.json()["moved"] == 1
+
+
+def test_role_of_other_org_is_404(env):
+    rs_role = _roles(env, env["rs"], "admin").json()["roles"][1]
+    r = env["c"].patch(f"/orgs/{env['eu'].id}/job-roles/{rs_role['id']}", json={"name": "x"},
+                       headers=env["hdr"](env["admin"]))
+    assert r.status_code == 404
