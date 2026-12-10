@@ -7,6 +7,11 @@
 ## [Unreleased]
 
 ### Added
+- **組織制權限子專案 4B-2：相機總覽與權限同步後端支援**（2026-12-11，`routers/orgs.py`、`routers/admin.py`）
+  - `GET /camera-overview/{camera_id}/guests`：這台相機的訪客清單（分享連結取得者或無組織帳號），限平台成員
+  - `DELETE /camera-overview/{camera_id}/guests/{user_id}`：撤銷訪客，需平台職務有 `grant` 動作；連同舊表推導列一併刪除（否則同步會補回），不刪自我授權列；寫稽核 `guest.revoke`
+  - `GET /admin/permissions/engine` 多回 `updated_at`、`updated_by_name`（最後切換時間與切換者）
+  - `GET /camera-overview` 每筆授權多回 `granted_by_org_id`，前端移交時據此精確計算會被撤銷的授權
 - **組織制權限子專案 4A：組織與職務管理後端**（2026-12-10，`permissions/{catalog,org_roles,engine,sync,writes}.py`、`routers/{orgs,auth,me_permissions}.py`、`models.py`、`main.py`）
   - 每個組織各自一份職務（`org_job_roles`、`org_job_role_actions`），可新增、刪除、改權限；新增動作 `roles`（職務管理）。帳號以 `users.job_role_id` 指向自己組織的職務
   - 新 API `/orgs`：組織、職務、成員（建立帳號／改職務／停用／移動）、組織邀請、授權、客戶關係；`PUT /camera-ownership/{id}`、`GET /camera-overview`
