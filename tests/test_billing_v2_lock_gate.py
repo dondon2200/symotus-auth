@@ -144,10 +144,15 @@ def test_邀請_鎖定相機不可建立分享(db, world):
     _locked(ei)
 
 
-def test_開機通知只推admin(db, world):
+def test_鎖定相機開機通知只推有訂閱的admin(db, world):
     from services.camera_notifier import get_notify_line_ids
     db.add(UserLineAccount(user_id=world["admin"].id, line_user_id="L-admin"))
     db.add(UserLineAccount(user_id=world["end_user"].id, line_user_id="L-eu"))
+    db.commit()
+    # 2026-12-11 起管理員不再預設收到：沒訂閱就沒有人收到
+    assert get_notify_line_ids(CAM, db) == []
+    db.add(CameraAccess(camera_id=CAM, user_id=world["admin"].id, granted_by=world["admin"].id,
+                        permission_level="stream_only", notify_on_online=True, invitation_id=0))
     db.commit()
     assert get_notify_line_ids(CAM, db) == ["L-admin"]
 

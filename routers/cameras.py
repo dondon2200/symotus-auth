@@ -669,16 +669,12 @@ def _set_notify(db: Session, camera_id: int, user: User, value: bool) -> None:
 
 def _is_subscribed(db: Session, camera_id: int, user: User) -> bool:
     """判斷此用戶目前是否會收到該相機的開機通知。
-    admin 預設會收（除非有明確退訂列）；其餘角色需有 notify_on_online=True 的列。"""
+    所有角色（含 admin，2026-12-11 起不再預設收到）都需有 notify_on_online=True 的列。"""
     rows = db.query(CameraAccess).filter(
         CameraAccess.camera_id == camera_id,
         CameraAccess.user_id == user.id,
     ).all()
-    has_true = any(getattr(a, "notify_on_online", False) for a in rows)
-    has_false = any(getattr(a, "notify_on_online", True) is False for a in rows)
-    if user.role == "symotus_admin":
-        return has_true or not has_false
-    return has_true
+    return any(getattr(a, "notify_on_online", False) for a in rows)
 
 
 @router.get("/{camera_id}/live-frame-url")

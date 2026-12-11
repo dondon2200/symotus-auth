@@ -118,20 +118,8 @@ def get_notify_line_ids(camera_id: int, db: Session) -> list[str]:
     # 計費 v2：鎖定相機只通知 admin（spec D8）
     from services.billing_v2 import locked_camera_ids
     locked = camera_id in locked_camera_ids(db)
-    # 0-d：對本相機明確退訂（notify_on_online=False）的 user_id，即使是 admin 也不通知。
-    opted_out = {
-        acc.user_id for acc in db.query(CameraAccess).filter(
-            CameraAccess.camera_id == camera_id,
-            CameraAccess.notify_on_online == False,
-        ).all()
-    }
-    # admin 預設通知，但尊重其對本相機的退訂
-    for u in db.query(User).filter(User.role == "symotus_admin").all():
-        if u.id not in opted_out:
-            for acc in u.line_accounts:
-                ids.add(acc.line_user_id)
-    if locked:
-        return list(ids)
+    # 2026-12-11：平台管理員不再預設收到所有相機的開機通知，和其他帳號一樣要自己訂閱
+    # （訂閱會在 camera_access 建一筆 notify_on_online=True 的列，見 routers/cameras._set_notify）。
     # 子專案 3（S5）：引擎模式整輪只讀一次；new 模式收件人改以 can(view) 判斷
     from permissions.settings import get_engine_mode
     use_new = get_engine_mode() == "new"
@@ -143,13 +131,18 @@ def get_notify_line_ids(camera_id: int, db: Session) -> list[str]:
         notify = getattr(acc, "notify_on_online", True)
         if not notify:
             continue
+        u = db.query(User).filter(User.id == acc.user_id).first()
+        # 鎖定相機只通知有訂閱的 admin（spec D8）；admin 不受分享政策與 can(view) 限制
+        if locked:
+            if u and u.role == "symotus_admin":
+                ids.update(la.line_user_id for la in u.line_accounts)
+            continue
         # D6：真分享列（granted_by 為他人）須通過 notify.subscribe 政策才推播——
         # 涵蓋 stream_only 新接受時預設 True 的列、改版前既有的 stream_only 訂閱者、
         # 以及「最新為準」降級後殘留的訂閱。自我配對列（granted_by==自己）視同擁有者不受限。
         if not use_new and (acc.granted_by and acc.granted_by != acc.user_id
                 and not level_allows(db, "notify.subscribe", acc.permission_level)):
             continue
-        u = db.query(User).filter(User.id == acc.user_id).first()
         # new 模式：能看見該相機（含組織狀態、鎖機）才通知；不再看 notify.subscribe 政策
         if use_new and not (u and can(db, u, "view", camera_id).allowed):
             continue

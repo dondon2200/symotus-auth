@@ -65,3 +65,35 @@ def test_legacy_and_shadow_keep_notify_subscribe_filter(w, mode):
     """舊規則：stream_only 的被分享列不過 notify.subscribe，即使新規則會放行。"""
     _mode(w, mode)
     assert get_notify_line_ids(CAM, w["s"]) == []
+
+
+# ── 2026-12-11：平台管理員不再預設收到所有相機的開機通知，要自己訂閱 ──
+def _admin(w):
+    s = w["s"]
+    adm = add_user(s, 50, "symotus_admin")
+    set_member(s, adm, get_or_create_admin_org(s), "admin.sysadmin")
+    s.add(UserLineAccount(user_id=adm.id, line_user_id="L-admin")); s.commit()
+    return adm
+
+
+@pytest.mark.parametrize("mode", ["legacy", "shadow", "new"])
+def test_admin_without_subscription_not_notified(w, mode):
+    _mode(w, mode)
+    _admin(w)
+    assert "L-admin" not in get_notify_line_ids(CAM, w["s"])
+
+
+@pytest.mark.parametrize("mode", ["legacy", "shadow", "new"])
+def test_admin_with_subscription_notified(w, mode):
+    _mode(w, mode)
+    adm = _admin(w)
+    w["s"].add(CameraAccess(camera_id=CAM, user_id=adm.id, granted_by=adm.id,
+                            permission_level="stream_only", notify_on_online=True, invitation_id=0))
+    w["s"].commit()
+    assert "L-admin" in get_notify_line_ids(CAM, w["s"])
+
+
+def test_admin_is_subscribed_needs_explicit_row(w):
+    from routers.cameras import _is_subscribed
+    adm = _admin(w)
+    assert _is_subscribed(w["s"], CAM, adm) is False
