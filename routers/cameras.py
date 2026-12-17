@@ -1012,8 +1012,9 @@ async def delete_camera(
                    f"method=DELETE status={resp.status_code}")
     db.commit()
 
-    # 清掉所有殘留的 camera_access，避免死記錄
-    db.query(CameraAccess).filter(CameraAccess.camera_id == camera_id).delete()
+    # 清掉 auth 這邊所有指向這台相機的資料（camera_access、歸屬、組織授權、訪客授權），避免死記錄
+    from permissions.writes import purge_camera
+    purge_camera(db, camera_id)
     db.commit()
     return {"success": True, "camera_id": camera_id}
 

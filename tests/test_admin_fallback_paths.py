@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from models import Base, User, CameraAccess, RolePolicy
+from models import Base, User, CameraAccess, RolePolicy, Organization, CameraOwnership, CameraGrant, GuestGrant
 import routers.cameras as cameras_mod
 from routers.cameras import nas_images, nas_image, delete_camera
 import routers.users as users_mod
@@ -34,7 +34,10 @@ _REAL_GET_ADMIN_TOKEN = cameras_mod._get_admin_camera_token
 @pytest.fixture()
 def db():
     engine = create_engine("sqlite://")
-    Base.metadata.create_all(engine, tables=[User.__table__, CameraAccess.__table__, RolePolicy.__table__])
+    Base.metadata.create_all(engine, tables=[
+        User.__table__, CameraAccess.__table__, RolePolicy.__table__,
+        # 刪除相機成功後會一併清歸屬與授權（purge_camera）
+        Organization.__table__, CameraOwnership.__table__, CameraGrant.__table__, GuestGrant.__table__])
     s = sessionmaker(bind=engine)()
     yield s
     s.close()
@@ -178,8 +181,13 @@ def test_delete_camera_reseller_self_grant_ok(db):
     reseller = _user(db, 34, "reseller")
     _grant(db, camera_id=52, user_id=reseller.id, granted_by=reseller.id, level="full")
 
+    db.add(CameraOwnership(camera_id=52, reseller_org_id=None, source="sync")); db.commit()
+
     result = asyncio.run(delete_camera(52, confirm=True, current_user=reseller, db=db))
     assert result["success"] is True
+    # 刪除後 auth 不留指向這台相機的歸屬與 camera_access
+    assert db.query(CameraOwnership).filter(CameraOwnership.camera_id == 52).count() == 0
+    assert db.query(CameraAccess).filter(CameraAccess.camera_id == 52).count() == 0
 
     remaining = db.query(CameraAccess).filter(CameraAccess.camera_id == 52).all()
     assert remaining == []  # 刪除後清掉殘留 grant

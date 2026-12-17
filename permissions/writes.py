@@ -8,7 +8,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from models import CameraGrant, CameraOwnership, GuestGrant, Organization, ResellerCustomer, User
+from models import CameraAccess, CameraGrant, CameraOwnership, GuestGrant, Organization, ResellerCustomer, User
 from permissions.catalog import GUEST_MAX_LEVEL, JOB_ROLE_TIER, LEVEL_ORDER, TIERS
 
 ADMIN_ORG_NAME = "Symotus"
@@ -160,3 +160,22 @@ def grant_guest(db: Session, camera_id: int, user_id: int, level: str,
 def revoke_guest(db: Session, guest_grant: GuestGrant, reason: str) -> None:
     guest_grant.revoked_at, guest_grant.revoke_reason = datetime.utcnow(), reason
     db.flush()
+
+
+def purge_camera(db: Session, camera_id: int, reason: str = "camera_deleted") -> dict:
+    """相機已從 Camera Backend 刪除：清掉 auth 這邊所有指向它的權限資料，回傳各表動到的筆數。
+
+    歸屬列與舊表 camera_access 直接刪（留著的話同步會依 camera_access 把歸屬補回來）；
+    組織授權與訪客授權改成已撤銷，保留紀錄。重複呼叫不會出錯。"""
+    out = {"camera_id": camera_id, "ownership": 0, "grants": 0, "guests": 0, "accesses": 0}
+    out["ownership"] = db.query(CameraOwnership).filter(CameraOwnership.camera_id == camera_id).delete()
+    for g in db.query(CameraGrant).filter(CameraGrant.camera_id == camera_id,
+                                          CameraGrant.revoked_at.is_(None)).all():
+        revoke_grant(db, g, reason)
+        out["grants"] += 1
+    for gg in db.query(GuestGrant).filter(GuestGrant.camera_id == camera_id,
+                                          GuestGrant.revoked_at.is_(None)).all():
+        revoke_guest(db, gg, reason)
+        out["guests"] += 1
+    out["accesses"] = db.query(CameraAccess).filter(CameraAccess.camera_id == camera_id).delete()
+    return out
