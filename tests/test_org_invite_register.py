@@ -6,7 +6,6 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-import permissions.settings as ps
 from database import get_db
 from models import InviteToken, RefreshToken, User
 from permissions import org_roles
@@ -21,9 +20,8 @@ def env(monkeypatch):
     factory = make_factory()
     s = factory()
     RefreshToken.__table__.create(bind=s.get_bind(), checkfirst=True)
-    monkeypatch.setattr(ps, "session_factory", factory)
     monkeypatch.setattr("routers.auth._rate_limit", lambda *a, **k: None)
-    ps.invalidate(); invalidate_role_actions_cache(); org_roles.invalidate_cache()
+    invalidate_role_actions_cache(); org_roles.invalidate_cache()
     seed_job_role_permissions(s)
     rs = create_org(s, "Customervip", "reseller"); s.commit()
     mgr = add_org_member(s, 2, rs, "reseller.manager")
@@ -31,7 +29,7 @@ def env(monkeypatch):
     app.dependency_overrides[get_db] = lambda: s
     with patch("routers.auth.get_camera_token", new=AsyncMock(return_value={})), TestClient(app) as c:
         yield dict(s=s, c=c, rs=rs, mgr=mgr)
-    s.close(); ps.invalidate()
+    s.close()
 
 
 def _invite(s, org, mgr, role_key, **kw):

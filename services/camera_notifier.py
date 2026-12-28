@@ -7,12 +7,14 @@
 OFFLINE_CONFIRM_POLLS 次輪詢才視為「真的關機」，才為下一次開機重新武裝。
 """
 import asyncio, logging, httpx, os
+from fastapi.concurrency import run_in_threadpool
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from sqlalchemy.orm import Session
 from database import SessionLocal
-from models import User, UserLineAccount, CameraAccess
-from policies import level_allows
+from models import User
+from permissions.engine import can
+from services.notify_prefs import subscriber_ids
 
 logger = logging.getLogger(__name__)
 
@@ -113,42 +115,14 @@ async def send_line_push(line_user_id: str, camera_id: int, camera_name: str):
 
 
 def get_notify_line_ids(camera_id: int, db: Session) -> list[str]:
-    """找應收通知的所有 LINE user ID"""
-    ids = set()
-    # 計費 v2：鎖定相機只通知 admin（spec D8）
-    from services.billing_v2 import locked_camera_ids
-    locked = camera_id in locked_camera_ids(db)
-    # 2026-12-11：平台管理員不再預設收到所有相機的開機通知，和其他帳號一樣要自己訂閱
-    # （訂閱會在 camera_access 建一筆 notify_on_online=True 的列，見 routers/cameras._set_notify）。
-    # 子專案 3（S5）：引擎模式整輪只讀一次；new 模式收件人改以 can(view) 判斷
-    from permissions.settings import get_engine_mode
-    use_new = get_engine_mode() == "new"
-    if use_new:
-        from permissions.engine import can
-    # camera_access 裡有綁定 LINE 且 notify_on_online=True 的用戶
-    for acc in db.query(CameraAccess).filter(CameraAccess.camera_id == camera_id).all():
-        # 只通知有訂閱的用戶（notify_on_online 預設 True）
-        notify = getattr(acc, "notify_on_online", True)
-        if not notify:
-            continue
-        u = db.query(User).filter(User.id == acc.user_id).first()
-        # 鎖定相機只通知有訂閱的 admin（spec D8）；admin 不受分享政策與 can(view) 限制
-        if locked:
-            if u and u.role == "symotus_admin":
-                ids.update(la.line_user_id for la in u.line_accounts)
-            continue
-        # D6：真分享列（granted_by 為他人）須通過 notify.subscribe 政策才推播——
-        # 涵蓋 stream_only 新接受時預設 True 的列、改版前既有的 stream_only 訂閱者、
-        # 以及「最新為準」降級後殘留的訂閱。自我配對列（granted_by==自己）視同擁有者不受限。
-        if not use_new and (acc.granted_by and acc.granted_by != acc.user_id
-                and not level_allows(db, "notify.subscribe", acc.permission_level)):
-            continue
-        # new 模式：能看見該相機（含組織狀態、鎖機）才通知；不再看 notify.subscribe 政策
-        if use_new and not (u and can(db, u, "view", camera_id).allowed):
-            continue
-        if u:
-            for line_acc in u.line_accounts:
-                ids.add(line_acc.line_user_id)
+    """應收通知的所有 LINE user ID：開著通知、而且現在看得到這台相機的人。
+
+    鎖機（計費）與帳號停用都由 can(view) 一併判斷；平台成員不受鎖機影響，但同樣要自己開通知。"""
+    ids: set[str] = set()
+    for user_id in subscriber_ids(db, camera_id):
+        u = db.get(User, user_id)
+        if u is not None and can(db, u, "view", camera_id).allowed:
+            ids.update(acc.line_user_id for acc in u.line_accounts)
     return list(ids)
 
 
@@ -166,7 +140,7 @@ async def check_and_notify():
                     # 本次開機尚未通知過 → 推播一次
                     cam_name = cam.get("name", f"相機 {cam_id}")
                     logger.info(f"{cam_name} booted online → pushing LINE")
-                    for lid in get_notify_line_ids(cam_id, db):
+                    for lid in await run_in_threadpool(get_notify_line_ids, cam_id, db):
                         await send_line_push(lid, cam_id, cam_name)
                     _notified[cam_id] = True
                 _offline_streak[cam_id] = 0
@@ -176,7 +150,7 @@ async def check_and_notify():
                 if _offline_streak[cam_id] >= OFFLINE_CONFIRM_POLLS:
                     _notified[cam_id] = False
     finally:
-        db.close()
+        await run_in_threadpool(db.close)
 
 
 async def start_camera_notifier():

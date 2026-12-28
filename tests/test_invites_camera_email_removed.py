@@ -1,57 +1,37 @@
-"""Task 5：建帳/邀請流程移除 camera_email。
-
-InviteToken.camera_ids 是 postgresql ARRAY(Integer)，sqlite 建表會直接炸
-（既有測試套件裡完全沒有 invites 相關測試，就是因為這個限制）。這裡註冊一個
-只在 sqlite dialect 生效、僅供測試用的 DDL 編譯覆寫（camera_ids 全程留 None，
-不觸發 ARRAY 的 bind processor），讓 invite_tokens 表能在 sqlite 建起來，藉此
-對 routers/invites.py 與 routers/auth.py 的 register() 邀請路徑做真正的整合測試。
-不影響任何正式程式碼——production 仍在 PostgreSQL 上跑，ARRAY 照舊。
-"""
+"""建帳與帳號邀請：不收 camera_email；邀請夾帶的相機授權給新帳號的組織。"""
 import asyncio
 
 import pytest
-from sqlalchemy import ARRAY, create_engine
-from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.orm import sessionmaker
 
 from datetime import datetime, timedelta
 
-from models import Base, User, InviteToken, RefreshToken, CameraAccess
+from sqlalchemy.orm.attributes import set_committed_value
+
+from models import InviteToken, User
+from permissions.writes import active_grant, ensure_org
 import routers.auth as auth_mod
 from routers.auth import register, UserCreateInternal
 from routers.invites import create_invite
 from schemas import InviteCreate
-
-
-@compiles(ARRAY, "sqlite")
-def _compile_array_as_json_for_sqlite(element, compiler, **kw):  # pragma: no cover - DDL only
-    return "JSON"
+from tests.perm_helpers import add_user, join_platform, make_factory, own_camera
 
 
 @pytest.fixture()
 def db():
-    engine = create_engine("sqlite://")
-    Base.metadata.create_all(engine, tables=[
-        User.__table__, InviteToken.__table__, RefreshToken.__table__, CameraAccess.__table__,
-    ])
-    s = sessionmaker(bind=engine)()
+    s = make_factory()()
     yield s
     s.close()
 
 
 @pytest.fixture()
 def reseller(db):
-    u = User(id=1, username="r1", email="r1@x.com", role="reseller")
-    db.add(u)
-    db.commit()
+    u = add_user(db, 1, "reseller"); ensure_org(db, u); db.commit()
     return u
 
 
 @pytest.fixture()
 def platform_admin(db):
-    u = User(id=2, username="admin1", email="admin1@x.com", role="symotus_admin")
-    db.add(u)
-    db.commit()
+    u = add_user(db, 2, "symotus_admin"); join_platform(db, u)
     return u
 
 
@@ -128,6 +108,19 @@ def test_register_邀請註冊不繼承invite的camera_email(db, reseller):
     assert user is not None
     assert user.camera_email is None
     assert user.camera_user_id is None
+
+
+def test_register_夾帶的相機授權給新組織_失去資格的那台略過(db, reseller):
+    own_camera(db, 7, reseller)
+    invite = _make_invite(db, reseller.id)
+    # sqlite 存不了 ARRAY，只放進記憶體中的物件；8 不是發邀請者負責的
+    set_committed_value(invite, "camera_ids", [7, 8])
+    body = UserCreateInternal(username="withcam", email="withcam@test.com", password="pw12345678",
+                              invite_token=invite.token)
+    asyncio.run(register(body, FakeRequest(), db=db, x_service_key=None, authorization=None))
+    user = db.query(User).filter(User.username == "withcam").one()
+    assert user.org_id and active_grant(db, 7, user.org_id).level == "photos_stream"
+    assert active_grant(db, 8, user.org_id) is None
 
 
 def test_register_internal路徑body夾帶camera_email也被忽略(db, platform_admin, monkeypatch):

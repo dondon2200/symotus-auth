@@ -6,22 +6,19 @@
 只推給有 is_active LINE 綁定的帳號；沒綁的人在分享管理頁看得到待處理清單。
 推播是 fire-and-forget：失敗只記 log，不影響請求本身。
 """
-import asyncio
 import logging
 import os
 
 import httpx
 from sqlalchemy.orm import Session
 
+from services.background import spawn
 from services.job_notifier import owner_line_ids
 
 logger = logging.getLogger(__name__)
 
 LINE_ACCESS_TOKEN = os.getenv("LINE_ACCESS_TOKEN", "")
 FRONTEND_URL = os.getenv("FRONTEND_URL", "https://user.symotus.com")
-
-# 持有強引用，否則 event loop 只留弱引用，推播可能在送出前被 GC 掉
-_pending: set[asyncio.Task] = set()
 
 
 def build_push_payload(line_user_id: str, header: str, title: str, body_text: str,
@@ -78,18 +75,10 @@ async def _send(payload: dict) -> bool:
 
 
 def _schedule(payloads: list[dict]) -> int:
-    """排入推播，回傳排了幾則（測試用）。沒有 running loop（例如同步測試）就只記錄不推。"""
-    if not payloads:
-        return 0
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
+    """排入推播，回傳排了幾則（測試用）。沒有 event loop 可用（例如同步測試）就只記錄不推。"""
+    if not all(spawn(_send, p) for p in payloads):
         logger.info("access_request_notifier: 沒有 event loop，略過 %d 則推播", len(payloads))
         return 0
-    for p in payloads:
-        task = loop.create_task(_send(p))
-        _pending.add(task)
-        task.add_done_callback(_pending.discard)
     return len(payloads)
 
 

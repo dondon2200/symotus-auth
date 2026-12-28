@@ -3,13 +3,11 @@ import asyncio
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
 from starlette.requests import Request
 
-from models import (
-    AuditLog, Base, CameraAccess, CameraAccessRequest, User, UserLineAccount,
-)
+from models import AuditLog, CameraAccessRequest, CameraGrant, GuestGrant, User, UserLineAccount
+from permissions.writes import active_grant, ensure_org
+from tests.perm_helpers import add_user, customer_camera, guest_camera, make_factory, own_camera
 from routers import access_requests as ar
 from services import access_request_notifier as notifier
 
@@ -21,12 +19,9 @@ CAMERAS = [
 
 @pytest.fixture()
 def db(monkeypatch):
-    engine = create_engine("sqlite://")
-    Base.metadata.create_all(engine, tables=[
-        User.__table__, CameraAccess.__table__, CameraAccessRequest.__table__,
-        AuditLog.__table__, UserLineAccount.__table__,
-    ])
-    s = sessionmaker(bind=engine)()
+    s = make_factory()()
+    for t in (CameraAccessRequest.__table__, UserLineAccount.__table__):
+        t.create(s.get_bind(), checkfirst=True)
 
     async def _cams():
         return CAMERAS
@@ -38,8 +33,7 @@ def db(monkeypatch):
 
 
 def _user(db, uid, role="end_user"):
-    u = User(id=uid, username=f"u{uid}", email=f"u{uid}@x.com", role=role, is_active=True)
-    db.add(u); db.commit()
+    u = add_user(db, uid, role); ensure_org(db, u); db.commit()
     return u
 
 
@@ -49,12 +43,6 @@ def _req():
 
 def _run(coro):
     return asyncio.run(coro)
-
-
-def _grant(db, camera_id, user_id, level="full"):
-    db.add(CameraAccess(camera_id=camera_id, user_id=user_id, granted_by=user_id,
-                        permission_level=level, invitation_id=0))
-    db.commit()
 
 
 def _lookup(db, user, **kw):
@@ -72,7 +60,7 @@ def test_lookup_not_exists(db):
 
 
 def test_lookup_has_access_returns_name(db):
-    u = _user(db, 1); _grant(db, 7, 1, "photos_stream")
+    u = _user(db, 1); guest_camera(db, 7, u, "photos_stream")
     r = _lookup(db, u, ip_address="192.168.108.1", port=8181)
     assert r == {"exists": True, "camera_id": 7, "has_access": True, "camera_name": "北屯工地 A 棟"}
 
@@ -114,7 +102,7 @@ def test_create_and_dedupe(db):
 
 
 def test_create_rejects_when_already_has_access(db):
-    u = _user(db, 1); _grant(db, 7, 1, "stream_only")
+    u = _user(db, 1); guest_camera(db, 7, u, "stream_only")
     with pytest.raises(HTTPException) as e:
         _create(db, u)
     assert e.value.status_code == 400 and e.value.detail["code"] == "ALREADY_HAS_ACCESS"
@@ -127,36 +115,52 @@ def test_create_unknown_camera_404(db):
 
 
 # ── 可核准的人與可見範圍 ──────────────────────────────────────────────────────
-def test_approvers_are_full_holders_and_admins(db):
-    _user(db, 1); _user(db, 2); _user(db, 3); _user(db, 9, "symotus_admin")
-    _grant(db, 7, 2, "full"); _grant(db, 7, 3, "photos_stream")
+def test_approvers_are_owner_reseller_and_platform(db):
+    """只有平台與負責的二房東能決定；客戶就算拿到「全功能管理」也不能替別人開權限。"""
+    owner = _user(db, 2, "reseller"); own_camera(db, 7, owner)
+    eu = _user(db, 3); customer_camera(db, 7, eu, "full", reseller=owner)
+    _user(db, 4, "reseller"); _user(db, 9, "symotus_admin")
     assert ar.approver_ids(db, 7) == [2, 9]
 
 
+def test_restricted_job_role_cannot_decide(db):
+    """同一家二房東的「技術安裝」沒有授權權限：不會收到通知，也不能核准。"""
+    from models import Organization
+    from permissions.writes import set_member
+    owner = _user(db, 2, "reseller"); own_camera(db, 7, owner)
+    inst = add_user(db, 5, "reseller"); set_member(db, inst, db.get(Organization, owner.org_id), "reseller.installer")
+    db.commit()
+    rid = _create(db, _user(db, 1))["id"]
+    assert ar.approver_ids(db, 7) == [2] and ar.list_incoming(db=db, current_user=inst) == []
+    with pytest.raises(HTTPException) as e:
+        ar.approve_access_request(rid, ar.ApproveBody(), db=db, current_user=inst)
+    assert e.value.status_code == 404
+
+
 def test_incoming_scope(db):
-    requester = _user(db, 1); owner = _user(db, 2); other = _user(db, 3)
+    requester = _user(db, 1); owner = _user(db, 2, "reseller"); other = _user(db, 3, "reseller")
     admin = _user(db, 9, "symotus_admin")
-    _grant(db, 7, 2, "full"); _grant(db, 8, 3, "full"); _grant(db, 7, 3, "photos_stream")
+    own_camera(db, 7, owner); own_camera(db, 8, other); guest_camera(db, 7, other)
     _create(db, requester, 7)
 
     mine = ar.list_incoming(db=db, current_user=owner)
     assert [r["camera_id"] for r in mine] == [7]
     assert mine[0]["requester_name"] == "u1" and mine[0]["requester_email"] == "u1@x.com"
-    assert ar.list_incoming(db=db, current_user=other) == []       # 只有 photos_stream，看不到
+    assert ar.list_incoming(db=db, current_user=other) == []       # 只是這台的訪客，看不到
     assert ar.list_incoming(db=db, current_user=requester) == []
     assert len(ar.list_incoming(db=db, current_user=admin)) == 1
 
 
 # ── 核准／拒絕 ────────────────────────────────────────────────────────────────
 def test_approve_grants_chosen_level(db):
-    requester = _user(db, 1); owner = _user(db, 2, "reseller"); _grant(db, 7, 2, "full")
+    requester = _user(db, 1); owner = _user(db, 2, "reseller"); own_camera(db, 7, owner)
     rid = _create(db, requester)["id"]
-    out = _run(ar.approve_access_request(rid, ar.ApproveBody(permission_level="stream_only"),
-                                         db=db, current_user=owner))
+    out = ar.approve_access_request(rid, ar.ApproveBody(permission_level="stream_only"),
+                                         db=db, current_user=owner)
     assert out["status"] == "approved"
-    acc = db.query(CameraAccess).filter(CameraAccess.user_id == 1, CameraAccess.camera_id == 7).one()
-    assert (acc.permission_level, acc.granted_by, acc.invitation_id) == ("stream_only", 2, 0)
-    assert db.query(User).get(1).reseller_id == 2          # 從屬樹回填
+    g = active_grant(db, 7, requester.org_id)              # 核准後替他建立客戶組織並授權
+    assert (g.level, g.granted_by_org_id, g.source) == ("stream_only", owner.org_id, "manual")
+    assert db.get(User, 1).reseller_id == 2          # 從屬樹回填
     assert ar.list_incoming(db=db, current_user=owner) == []
     done = ar.list_incoming(status="all", db=db, current_user=owner)[0]
     assert done["status"] == "approved" and done["decided_by_name"] == "u2"
@@ -166,33 +170,33 @@ def test_approve_twice_409_and_bad_level_400(db):
     requester = _user(db, 1); admin = _user(db, 9, "symotus_admin")
     rid = _create(db, requester)["id"]
     with pytest.raises(HTTPException) as e:
-        _run(ar.approve_access_request(rid, ar.ApproveBody(permission_level="root"), db=db, current_user=admin))
+        ar.approve_access_request(rid, ar.ApproveBody(permission_level="root"), db=db, current_user=admin)
     assert e.value.status_code == 400
-    _run(ar.approve_access_request(rid, ar.ApproveBody(), db=db, current_user=admin))
+    ar.approve_access_request(rid, ar.ApproveBody(), db=db, current_user=admin)
     with pytest.raises(HTTPException) as e:
-        _run(ar.approve_access_request(rid, ar.ApproveBody(), db=db, current_user=admin))
+        ar.approve_access_request(rid, ar.ApproveBody(), db=db, current_user=admin)
     assert e.value.status_code == 409 and e.value.detail["code"] == "REQUEST_ALREADY_DECIDED"
 
 
 def test_non_approver_gets_404(db):
     """沒有全功能管理權限的人不該知道請求存在；請求者自己也不能核准自己。"""
-    requester = _user(db, 1); viewer = _user(db, 3); _grant(db, 7, 3, "photos_stream")
+    requester = _user(db, 1); viewer = _user(db, 3); guest_camera(db, 7, viewer)
     rid = _create(db, requester)["id"]
     for who in (viewer, requester):
         with pytest.raises(HTTPException) as e:
-            _run(ar.approve_access_request(rid, ar.ApproveBody(), db=db, current_user=who))
+            ar.approve_access_request(rid, ar.ApproveBody(), db=db, current_user=who)
         assert e.value.status_code == 404
         with pytest.raises(HTTPException) as e:
-            _run(ar.reject_access_request(rid, db=db, current_user=who))
+            ar.reject_access_request(rid, db=db, current_user=who)
         assert e.value.status_code == 404
-    assert db.query(CameraAccess).filter(CameraAccess.user_id == 1).count() == 0
+    assert db.query(CameraGrant).count() == 0
 
 
 def test_reject_grants_nothing_and_allows_new_request(db):
     requester = _user(db, 1); admin = _user(db, 9, "symotus_admin")
     rid = _create(db, requester)["id"]
-    assert _run(ar.reject_access_request(rid, db=db, current_user=admin))["status"] == "rejected"
-    assert db.query(CameraAccess).count() == 0
+    assert ar.reject_access_request(rid, db=db, current_user=admin)["status"] == "rejected"
+    assert db.query(CameraGrant).count() == 0 and db.query(GuestGrant).count() == 0
     assert _create(db, requester)["id"] != rid          # 被拒絕後可以再送一次
 
 

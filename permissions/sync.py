@@ -1,12 +1,10 @@
-"""從舊資料（users／camera_access／camera_invitations）同步到組織制的表（規格 §5）。
+"""把舊資料（users／camera_access／camera_invitations）轉成組織制的表（規格 §5）。
 
-可重複執行：第一次是搬遷，之後在 shadow／new 模式期間每小時跑一次，讓新表跟上新帳號、新配對、
-新增或撤銷的授權；camera_access 有變動的 commit 也會經 permissions.autosync 在背景觸發（子專案 3，S6）。
-子專案 4 清理舊表、新表成為唯一寫入來源之後，這個同步才停用。
-
-判斷不出來的情況不自動決定，列進 conflicts，由人工用 overrides 指定歸屬。
+舊表已退場（子專案 5）：這裡只在切換當下由 permissions.retire 跑最後一次，
+以及切換前用 scripts/migrate_to_orgs.py 產生檢查報表。切換完成後不可再跑——
+它會把「舊表沒有、但新表有」的訪客授權當成已撤銷。
+判斷不出來的情況不自動決定，列進 conflicts。
 """
-import asyncio
 import logging
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
@@ -15,7 +13,6 @@ from typing import Optional
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from database import SessionLocal
 from models import (CameraAccess, CameraGrant, CameraInvitation, CameraOwnership, GuestGrant,
                     Organization, User)
 from permissions.catalog import GUEST_MAX_LEVEL, LEVEL_ORDER, cap_level
@@ -341,37 +338,3 @@ def _reconcile(db: Session, r: SyncReport, overrides: dict) -> None:
             inv.org_id = u.org_id
             r.invitations_tagged += 1
     db.flush()
-
-
-SYNC_INTERVAL_SECONDS = 3600
-
-# 每小時同步會跑一段較長的交易，不能用 permissions.settings.session_factory：
-# 那是只給影子比對與模式讀取用的 2 連線小池（逾時 0.5 秒），同步佔住會餓死正在服務的請求。
-# 這裡改用主連線池；測試時以 monkeypatch 換成測試用 factory。
-sync_session_factory = SessionLocal
-
-
-def sync_once() -> Optional[SyncReport]:
-    """shadow／new 模式才同步（實作調整 4；子專案 3 S6：new 模式持續同步，直到子專案 4 清理舊表）。
-
-    legacy 模式等人工跑過搬遷腳本、確認報表後才開始。
-    除了每小時迴圈與手動 POST，camera_access 有變動的 commit 也會經 permissions.autosync 觸發。
-    """
-    from permissions import settings as perm_settings
-    if perm_settings.get_engine_mode() not in ("shadow", "new"):
-        return None
-    with sync_session_factory() as db:
-        db.info["perm_sync"] = True  # 標記為同步自己的 session，autosync 不會因它的 commit 再觸發
-        report = reconcile(db)
-    if report.conflicts and not _skipped_by_lock(report):
-        logger.warning("permission sync：%d 筆衝突待人工處理", len(report.conflicts))
-    return report
-
-
-async def start_permission_sync_loop() -> None:
-    while True:
-        try:
-            await asyncio.to_thread(sync_once)
-        except Exception:
-            logger.exception("permission sync 失敗")
-        await asyncio.sleep(SYNC_INTERVAL_SECONDS)

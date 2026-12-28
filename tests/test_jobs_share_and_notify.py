@@ -16,10 +16,11 @@ from fastapi.testclient import TestClient
 
 from database import SessionLocal, engine
 from models import GDriveJob, GoogleDriveCredential, TimelapsJob, UserLineAccount
-import routers.jobs as jobs_module
+from services import spark_jobs
+from routers import gdrive as gdrive_routes, video_share
 from routers.jobs import router as jobs_router
 from auth import create_video_share_ticket, decode_video_share_ticket
-from services import job_notifier
+from services import background, job_notifier
 
 from tests.test_jobs_admin_visibility import jobs_db, people, _seed  # noqa: F401
 
@@ -46,13 +47,15 @@ def share_client(jobs_db, monkeypatch):  # noqa: F811
         t.create(bind=engine, checkfirst=True)
     _fake_spark.status = {}
     real_client = httpx.AsyncClient
-    monkeypatch.setattr(jobs_module.httpx, "AsyncClient",
+    monkeypatch.setattr(spark_jobs.httpx, "AsyncClient",
                         lambda **kw: real_client(transport=httpx.MockTransport(_fake_spark), **kw))
     a = FastAPI()
     a.include_router(jobs_router)
+    a.include_router(gdrive_routes.router)
+    a.include_router(video_share.router)
     with TestClient(a, base_url="https://testserver") as c:
         yield c
-    monkeypatch.setattr(jobs_module.httpx, "AsyncClient", real_client)
+    monkeypatch.setattr(spark_jobs.httpx, "AsyncClient", real_client)
 
 
 @pytest.fixture(autouse=True)
@@ -77,7 +80,7 @@ def _bind_line(db, user, line_id, active=True):
 async def _drain():
     """等 fire-and-forget 的推播任務跑完。"""
     for _ in range(5):
-        pending = [t for t in job_notifier._pending if not t.done()]
+        pending = [t for t in background._pending if not t.done()]
         if not pending:
             return
         await asyncio.gather(*pending, return_exceptions=True)

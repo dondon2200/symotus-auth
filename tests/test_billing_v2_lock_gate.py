@@ -10,11 +10,16 @@ from datetime import date
 import pytest
 from fastapi import HTTPException
 
+from routers import camera_media
+from routers import camera_notify
+from services import camera_backend
 import routers.cameras as cameras_mod
 from models import (
-    BillingPlanV2, BillingSubscriptionV2, CameraAccess, CameraInvitation, User, UserLineAccount,
+    BillingPlanV2, BillingSubscriptionV2, CameraInvitation, User, UserLineAccount,
 )
 from services.billing_v2 import invalidate_lock_cache
+from services.notify_prefs import set_pref
+from tests.perm_helpers import customer_camera, own_camera
 
 CAM = 44
 
@@ -24,10 +29,8 @@ def world(db, make_user):
     admin = make_user("adm", "adm@test.com", role="symotus_admin")
     reseller = make_user("res", "res@test.com", role="reseller")
     end_user = make_user("eu", "eu@test.com", role="end_user")
-    db.add(CameraAccess(camera_id=CAM, user_id=reseller.id, granted_by=reseller.id,
-                        permission_level="full", invitation_id=0))
-    db.add(CameraAccess(camera_id=CAM, user_id=end_user.id, granted_by=reseller.id,
-                        permission_level="full", invitation_id=0))
+    own_camera(db, CAM, reseller)
+    customer_camera(db, CAM, end_user, "full", reseller=reseller)
     plan = BillingPlanV2(name="月", term="monthly", cycle="monthly", price=1)
     db.add(plan)
     db.commit()
@@ -55,8 +58,8 @@ def _no_network(monkeypatch):
     """任何漏網的 Camera Backend 呼叫都讓測試失敗，而不是真的打出去。"""
     async def boom(*a, **k):
         raise AssertionError("不應該打到 Camera Backend")
-    monkeypatch.setattr(cameras_mod, "_get_admin_camera_token", boom)
-    monkeypatch.setattr(cameras_mod, "get_camera_backend_token", boom)
+    monkeypatch.setattr(camera_backend, "_get_admin_camera_token", boom)
+    monkeypatch.setattr(camera_backend, "get_camera_backend_token", boom)
 
 
 class FakeRequest:
@@ -78,19 +81,19 @@ def test_相機詳情與代理擋下(db, world, role):
         _run(cameras_mod.proxy_camera_api(CAM, FakeRequest("PUT"), "timesnap", current_user=u, db=db))
     _locked(ei)
     with pytest.raises(HTTPException) as ei:
-        _run(cameras_mod.get_live_frame_url(CAM, current_user=u, db=db))
+        camera_media.get_live_frame_url(CAM, current_user=u, db=db)
     _locked(ei)
     with pytest.raises(HTTPException) as ei:
-        _run(cameras_mod.subscribe_online_notification(CAM, current_user=u, db=db))
+        _run(camera_notify.subscribe_online_notification(CAM, current_user=u, db=db))
     _locked(ei)
     with pytest.raises(HTTPException) as ei:
         _run(cameras_mod.unbind_camera(CAM, current_user=u, db=db))
     _locked(ei)
     with pytest.raises(HTTPException) as ei:
-        _run(cameras_mod.nas_images(FakeRequest(params={"camera_id": str(CAM)}), current_user=u, db=db))
+        _run(camera_media.nas_images(FakeRequest(params={"camera_id": str(CAM)}), current_user=u, db=db))
     _locked(ei)
     with pytest.raises(HTTPException) as ei:
-        _run(cameras_mod.nas_image(FakeRequest(params={"path": "/homes/firmness/SER44/2026-09-01/1.jpg"}),
+        _run(camera_media.nas_image(FakeRequest(params={"path": "/homes/firmness/SER44/2026-09-01/1.jpg"}),
                                    current_user=u, db=db))
     _locked(ei)
 
@@ -102,7 +105,7 @@ def test_刪除相機擋下reseller(db, world):
 
 
 def test_縮圖略過鎖定相機(db, world):
-    assert _run(cameras_mod.get_thumbnails(str(CAM), current_user=world["end_user"], db=db)) == {}
+    assert _run(camera_media.get_thumbnails(str(CAM), current_user=world["end_user"], db=db)) == {}
 
 
 def test_解鎖後不擋(db, world):
@@ -111,21 +114,31 @@ def test_解鎖後不擋(db, world):
     world["sub"].lock_released_at = datetime.utcnow()
     db.commit()
     invalidate_lock_cache()
-    # 不再丟 CAMERA_LOCKED；接著會去拿 token → 被 _no_network 攔下
-    with pytest.raises(AssertionError):
+    # 不再丟 CAMERA_LOCKED；接著會去拿平台 token → 被 _no_network 攔下，變成 502
+    with pytest.raises(HTTPException) as ei:
         _run(cameras_mod.get_camera(CAM, current_user=world["reseller"], db=db))
+    assert ei.value.status_code == 502
 
 
 def test_相機清單標記並清掉連線資訊(db, world, monkeypatch):
-    async def no_token(u):
-        return ""
+    class Client:
+        def __init__(self, *a, **k): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
 
-    async def detail(cid, owner, holder):
-        return {"id": cid, "name": "cam", "ip_address": "10.0.0.1", "port": 80, "device_serial_id": "SER44",
-                "spark_nas_path": "/x", "online_status": "online"}
+        async def get(self, url, **k):
+            class R:
+                status_code = 200
+                def json(self):
+                    return {"cameras": [{"id": CAM, "name": "cam", "ip_address": "10.0.0.1", "port": 80,
+                                         "device_serial_id": "SER44", "spark_nas_path": "/x",
+                                         "online_status": "online"}]}
+            return R()
 
-    monkeypatch.setattr(cameras_mod, "get_camera_backend_token", no_token)
-    monkeypatch.setattr(cameras_mod, "fetch_camera_detail", detail)
+    async def tok(db):
+        return "platform"
+    monkeypatch.setattr(cameras_mod, "platform_camera_token", tok)
+    monkeypatch.setattr(camera_backend.httpx, "AsyncClient", Client)
     out = _run(cameras_mod.list_cameras(current_user=world["end_user"], db=db))
     cam = out["cameras"][0]
     assert cam["billing"]["locked"] == "suspended"
@@ -151,8 +164,10 @@ def test_鎖定相機開機通知只推有訂閱的admin(db, world):
     db.commit()
     # 2026-12-11 起管理員不再預設收到：沒訂閱就沒有人收到
     assert get_notify_line_ids(CAM, db) == []
-    db.add(CameraAccess(camera_id=CAM, user_id=world["admin"].id, granted_by=world["admin"].id,
-                        permission_level="stream_only", notify_on_online=True, invitation_id=0))
+    set_pref(db, world["end_user"].id, CAM, True)    # 開著也沒用：相機鎖定中，他看不到
+    db.commit()
+    assert get_notify_line_ids(CAM, db) == []
+    set_pref(db, world["admin"].id, CAM, True)
     db.commit()
     assert get_notify_line_ids(CAM, db) == ["L-admin"]
 
@@ -165,29 +180,30 @@ def test_鎖定相機開機通知只推有訂閱的admin(db, world):
 EXEMPT = {
     ("/cameras/{camera_id}/notify-unsubscribe", "POST"): "退訂只會減少推播，鎖定時也應允許",
     ("/cameras/{camera_id}/notify-status", "GET"): "只回訂閱狀態，不含相機資料",
-    ("/cameras/{camera_id}/prepare-timelapse", "POST"): "被 /{camera_id}/{path} catch-all 先攔，該處已有閘門",
-    ("/reseller/cameras/{camera_id}/access", "GET"): "只列出授權名單，不含相機資料",
-    ("/reseller/cameras/{camera_id}/access/{user_id}", "DELETE"): "撤銷授權只會減少存取",
-    ("/admin/camera-access/{camera_id}", "GET"): "symotus_admin 專用，本來就不受鎖定限制",
     ("/camera-ownership/{camera_id}", "PUT"): "平台管理員專用（設定相機負責的二房東），不讀寫相機資料",
     ("/camera-overview/{camera_id}/guests", "GET"): "平台成員專用，只列訪客名單，不含相機資料",
     ("/camera-overview/{camera_id}/guests/{user_id}", "DELETE"): "平台成員專用，撤銷訪客只會減少存取",
 }
-GATE_TOKENS = ("assert_camera_unlocked", "locked_camera_ids", "_get_public_cam")
+# require_perm 內部會檢查鎖機（permissions.engine.can），所以也算閘門
+GATE_TOKENS = ("require_perm", "assert_camera_unlocked", "locked_camera_ids", "_get_public_cam")
 
 
 def test_所有相機路由都有閘門或已登記豁免():
     os.environ.setdefault("CAMERA_SERVICE_KEY", "x")
     from main import app
-    missing = []
-    for r in app.routes:
-        path = getattr(r, "path", "")
+    from fastapi.routing import iter_route_contexts
+    missing, checked = [], 0
+    # FastAPI 0.13x 起 app.routes 不再攤平 include_router 的內容，直接走訪會一條都盤不到卻照樣綠燈
+    for r in iter_route_contexts(app.routes):
+        path = getattr(r, "path", "") or ""
         if "{camera_id" not in path and "/cameras/public/{token}" not in path:
             continue
         for m in sorted(getattr(r, "methods", []) or []):
+            checked += 1
             if (path, m) in EXEMPT:
                 continue
             src = inspect.getsource(r.endpoint)
             if not any(t in src for t in GATE_TOKENS):
                 missing.append(f"{m} {path}")
+    assert checked >= 20, f"只盤到 {checked} 條相機路由，盤點本身壞了"
     assert not missing, f"這些相機路由沒有計費鎖定閘門，請補上或登記到 EXEMPT：{missing}"

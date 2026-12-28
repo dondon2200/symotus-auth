@@ -1,4 +1,4 @@
-"""子專案 3：依動作選 can()／can_org()，並把拒絕轉成 HTTP 錯誤（規格 §3.1）。"""
+"""依動作選 can()／can_org()，並把拒絕轉成 HTTP 錯誤（規格 §3.1）。"""
 from typing import NoReturn, Optional
 
 from fastapi import HTTPException

@@ -1,4 +1,4 @@
-"""組織制權限判斷（規格 §4）。所有閘門最後都問這裡；本子專案只在影子比對中呼叫。
+"""組織制權限判斷（規格 §4）。所有閘門最後都問這裡。
 
 can()：跟某台相機有關的動作。can_org()：跟相機無關的組織動作（Task 5）。
 查不到資料一律拒絕（fail-closed），reason 寫明原因，給差異紀錄與除錯用。
@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from models import CameraGrant, CameraOwnership, GuestGrant, Organization, OrgJobRole, ResellerCustomer, User
 from permissions.catalog import (
-    CAMERA_ACTIONS, GUEST_ACTIONS, JOB_ROLE_TIER, LEVEL_ACTIONS, TIER_FORBIDDEN, role_actions,
+    CAMERA_ACTIONS, GUEST_ACTIONS, JOB_ROLE_TIER, LEVEL_ACTIONS, LEVEL_ORDER, TIER_FORBIDDEN, role_actions,
 )
 from services.billing_v2 import locked_camera_ids
 
@@ -139,6 +139,47 @@ def visible_camera_ids(db: Session, user: User) -> Optional[set]:
     return ids
 
 
+def camera_relation(db: Session, user: User, camera_id: int) -> tuple:
+    """(關係, 等級)：platform／owner_reseller 一律 full；customer、guest 取較高的授權等級；沒有關係回 (None, None)。
+
+    只回答「這台相機怎麼來的」，給畫面標示與離開相機用；能不能做某個動作一律問 can()。"""
+    org, problem = check_user_and_org(db, user)
+    if problem:
+        return None, None
+    if org is not None and org.tier == "admin":
+        return "platform", "full"
+    return relations_map(db, user, only=int(camera_id)).get(int(camera_id), (None, None))
+
+
+def relations_map(db: Session, user: User, only: Optional[int] = None) -> dict:
+    """{camera_id: (關係, 等級)}。平台成員看得到全部，不在這裡列舉，回空字典。"""
+    org, problem = check_user_and_org(db, user)
+    if problem or (org is not None and org.tier == "admin"):
+        return {}
+    out: dict = {}
+
+    def _rows(q, col):
+        return q.filter(col == only).all() if only is not None else q.all()
+
+    def _add(cid, relation, level):
+        cur = out.get(cid)
+        if cur is None or LEVEL_ORDER[level] > LEVEL_ORDER[cur[1]]:
+            out[cid] = (relation, level)
+
+    if org is not None and org.tier == "reseller":
+        for o in _rows(db.query(CameraOwnership).filter(CameraOwnership.reseller_org_id == org.id),
+                       CameraOwnership.camera_id):
+            _add(o.camera_id, "owner_reseller", "full")
+    if org is not None and org.tier == "end_user":
+        for g in _rows(db.query(CameraGrant).filter(CameraGrant.org_id == org.id,
+                                                    CameraGrant.revoked_at.is_(None)), CameraGrant.camera_id):
+            _add(g.camera_id, "customer", g.level)
+    for g in _rows(db.query(GuestGrant).filter(GuestGrant.user_id == user.id,
+                                               GuestGrant.revoked_at.is_(None)), GuestGrant.camera_id):
+        _add(g.camera_id, "guest", g.level)
+    return out
+
+
 ORG_LEVEL_ACTIONS = ("grant", "members", "billing", "pair")
 
 
@@ -235,8 +276,3 @@ def can_assign_role(db: Session, user: Optional[User], job_role: str, target_org
     if not role_actions(db, job_role) <= mine:
         return _deny("exceeds_own_actions")
     return Decision(True, "ok")
-
-
-# 舊的私有名稱別名，避免外部殘留引用中斷
-_check_user_and_org = check_user_and_org
-_member_actions = member_actions

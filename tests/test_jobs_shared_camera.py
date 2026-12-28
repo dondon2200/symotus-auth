@@ -10,19 +10,18 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from database import SessionLocal, engine
-from models import CameraAccess, FeaturePolicy, GDriveJob, GoogleDriveCredential, TimelapsJob
-import policies
-import routers.jobs as jobs_module
+from models import GDriveJob, GoogleDriveCredential, TimelapsJob, User
+from services import spark_jobs
+from routers import gdrive as gdrive_routes, video_share
 from routers.jobs import router as jobs_router
+from tests.perm_helpers import customer_camera, own_camera
 
 
 @pytest.fixture()
 def jobs_db(db):
-    for t in (GoogleDriveCredential.__table__, GDriveJob.__table__, TimelapsJob.__table__,
-              CameraAccess.__table__, FeaturePolicy.__table__):
+    for t in (GoogleDriveCredential.__table__, GDriveJob.__table__, TimelapsJob.__table__):
         t.drop(bind=engine, checkfirst=True)
         t.create(bind=engine, checkfirst=True)
-    policies.invalidate_cache()
     session = SessionLocal()
     try:
         yield session
@@ -34,9 +33,11 @@ def jobs_db(db):
 def api(jobs_db, monkeypatch):
     async def _no_sync(db, jobs):
         return None
-    monkeypatch.setattr(jobs_module, "_sync_jobs_with_spark", _no_sync)
+    monkeypatch.setattr(spark_jobs, "_sync_jobs_with_spark", _no_sync)
     a = FastAPI()
     a.include_router(jobs_router)
+    a.include_router(gdrive_routes.router)
+    a.include_router(video_share.router)
     with TestClient(a, base_url="https://testserver") as c:
         yield c
 
@@ -50,7 +51,7 @@ def people(make_user):
     }
 
 
-def _seed(db, people, level="photos_stream", granted_by=None):
+def _seed(db, people, level="photos_stream"):
     owner, client = people["owner"], people["client"]
     db.add_all([
         TimelapsJob(user_id=owner.id, job_id="cam7-owner", camera_id=7, camera_name="工地 A",
@@ -64,11 +65,11 @@ def _seed(db, people, level="photos_stream", granted_by=None):
         GDriveJob(user_id=owner.id, status="completed", folder_name="owner folder",
                   fps=30, resolution="1920x1080", total_images=3, downloaded_count=3,
                   spark_job_id="spark-owner", job_params="{}"),
-        CameraAccess(camera_id=7, user_id=client.id,
-                     granted_by=granted_by if granted_by is not None else owner.id,
-                     permission_level=level),
     ])
     db.commit()
+    reseller = db.get(User, owner.id)
+    own_camera(db, 7, reseller)
+    customer_camera(db, 7, db.get(User, client.id), level, reseller=reseller)
 
 
 def _ids(resp):
@@ -91,9 +92,11 @@ class TestRead:
         _seed(jobs_db, people, level="stream_only")
         assert _ids(api.get("/jobs", headers=auth_headers(people["client"]))) == ["cam9-client"]
 
-    def test_自己配對的列視同擁有者不看等級(self, api, jobs_db, people, auth_headers):
-        _seed(jobs_db, people, level="stream_only", granted_by=people["client"].id)
-        assert "cam7-owner" in _ids(api.get("/jobs", headers=auth_headers(people["client"])))
+    def test_負責的二房東看得到別人在這台相機做的影片(self, api, jobs_db, people, auth_headers):
+        _seed(jobs_db, people)
+        jobs_db.add(TimelapsJob(user_id=people["stranger"].id, job_id="cam7-other", camera_id=7,
+                                status="completed", percent_complete=100)); jobs_db.commit()
+        assert "cam7-other" in _ids(api.get("/jobs", headers=auth_headers(people["owner"])))
 
     def test_沒有任何授權的人只看自己的(self, api, jobs_db, people, auth_headers):
         _seed(jobs_db, people)

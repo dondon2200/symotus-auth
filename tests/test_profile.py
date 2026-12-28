@@ -17,7 +17,7 @@ def test_me_returns_current_user(client, make_user, auth_headers):
 
 
 def test_me_requires_token(client):
-    assert client.get("/auth/me").status_code == 403
+    assert client.get("/auth/me").status_code == 401
 
 
 def test_me_exposes_credential_flags(client, make_user, auth_headers):

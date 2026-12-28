@@ -1,52 +1,18 @@
-"""三模式政策等級（spec D3/D5/D6）：
-stream.view/notify.subscribe 升為 photos_stream、photos.view 降為 stream_only、
-新增 photos.download、camera.delete/device.replace 開放 full。
-測試走 FEATURE_DEFAULTS fallback（FakeDb 回空政策表）。"""
-import policies
-from policies import level_allows, invalidate_cache
+"""分享等級對照表（policies.py）：與判斷規則一致、seed 的一次性 remap。"""
+from policies import invalidate_cache
 
 
-class _Q:
-    def all(self):
-        return []
-
-
-class _Db:
-    def query(self, model):
-        return _Q()
-
-
-def setup_function(_):
-    invalidate_cache()
-
-
-def test_stream_view_requires_photos_stream():
-    db = _Db()
-    assert not level_allows(db, "stream.view", "stream_only")
-    assert level_allows(db, "stream.view", "photos_stream")
-
-
-def test_photos_view_open_to_stream_only():
-    assert level_allows(_Db(), "photos.view", "stream_only")
-
-
-def test_photos_download_requires_photos_stream():
-    db = _Db()
-    assert not level_allows(db, "photos.download", "stream_only")
-    assert level_allows(db, "photos.download", "photos_stream")
-
-
-def test_notify_subscribe_requires_photos_stream():
-    db = _Db()
-    assert not level_allows(db, "notify.subscribe", "stream_only")
-    assert level_allows(db, "notify.subscribe", "photos_stream")
-
-
-def test_delete_and_replace_open_to_full():
-    db = _Db()
-    assert level_allows(db, "camera.delete", "full")
-    assert level_allows(db, "device.replace", "full")
-    assert not level_allows(db, "camera.delete", "photos_stream")
+def test_display_table_matches_engine_levels():
+    """前端拿 GET /policies 決定要不要藏按鈕，這張表要和真正放行的規則（LEVEL_ACTIONS）一致。
+    刪除相機、換裝置、分享、通知在組織制另有規則，不在這裡比。"""
+    from permissions.actions import feature_to_action
+    from permissions.catalog import LEVEL_ACTIONS, LEVEL_ORDER
+    for key, min_level, _ in FEATURE_DEFAULTS:
+        if key in ("camera.delete", "device.replace", "camera.share", "notify.subscribe", "camera.unbind"):
+            continue
+        action = feature_to_action(key)
+        for level, rank in LEVEL_ORDER.items():
+            assert (action in LEVEL_ACTIONS[level]) == (rank >= LEVEL_ORDER[min_level]), (key, level)
 
 
 # ── seed_policies 一次性 remap（I3）────────────────────────────────

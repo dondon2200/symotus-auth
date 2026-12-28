@@ -20,10 +20,12 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import httpx
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from database import SessionLocal
 from models import User, UserLineAccount
+from services.background import spawn
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +41,6 @@ STALE_HOURS = 24
 
 _recent: dict[str, float] = {}
 # 持有 fire-and-forget 任務的強引用，否則 event loop 只留弱引用，推播可能在送出前被 GC 掉
-_pending: set[asyncio.Task] = set()
 
 
 def _job_url(kind: str, key) -> str:
@@ -130,7 +131,7 @@ def schedule_job_notification(db: Session, kind: str, key, owner_id: int, title:
     """在任務轉成終態後呼叫。回傳是否真的排了推播（測試用）。
 
     kind: "camera" | "gdrive"；key: 相機任務用 Spark job_id、GDrive 用本地 id。
-    要在 running loop 裡呼叫（FastAPI handler 或背景工作皆可）；沒有 loop 就只記錄不推。
+    同步端點、async 端點、背景工作都能呼叫；完全沒有 event loop 時只記錄不推。
     """
     if status not in ("completed", "failed"):
         return False
@@ -150,39 +151,44 @@ def schedule_job_notification(db: Session, kind: str, key, owner_id: int, title:
     if not line_ids:
         return False
     url = _job_url(kind, key)
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
+    if not all(spawn(send_job_push, lid, title, status, url) for lid in line_ids):
         logger.warning("job_notifier: 沒有 event loop，略過 %s 的推播", dedup_key)
         return False
-    for lid in line_ids:
-        task = loop.create_task(send_job_push(lid, title, status, url))
-        _pending.add(task)
-        task.add_done_callback(_pending.discard)
     return True
 
 
 async def sync_once() -> None:
     """把未結束的任務向 Spark 對齊一次（相機任務＋已送 Spark 的 GDrive 任務）。"""
-    # 延遲 import：routers.jobs 在模組頂層 import 本模組，這裡反向 import 要等到執行期
+    # 延遲 import：spark_jobs 在模組頂層 import 本模組，這裡反向 import 要等到執行期
     from models import TimelapsJob, GDriveJob
-    from routers import jobs as jobs_module
+    from services import spark_jobs
 
     db = SessionLocal()
     try:
-        cam_jobs = db.query(TimelapsJob).filter(
-            ~TimelapsJob.status.in_(("completed", "failed", "Completed", "Failed"))
-        ).all()
+        def unfinished():
+            cam_jobs = db.query(TimelapsJob).filter(
+                ~TimelapsJob.status.in_(("completed", "failed", "Completed", "Failed"))
+            ).all()
+            return cam_jobs
+
+        cam_jobs = await run_in_threadpool(unfinished)
+
         if cam_jobs:
-            await jobs_module._sync_jobs_with_spark(db, cam_jobs)
-        gd_jobs = db.query(GDriveJob).filter(
-            GDriveJob.status == "processing",
-            GDriveJob.spark_job_id.isnot(None),
-        ).all()
+            await spark_jobs._sync_jobs_with_spark(db, cam_jobs)
+
+        def submitted():
+            gd_jobs = db.query(GDriveJob).filter(
+                GDriveJob.status == "processing",
+                GDriveJob.spark_job_id.isnot(None),
+            ).all()
+            return gd_jobs
+
+        gd_jobs = await run_in_threadpool(submitted)
+
         for job in gd_jobs:
-            await jobs_module.sync_gdrive_job_with_spark(db, job)
+            await spark_jobs.sync_gdrive_job_with_spark(db, job)
     finally:
-        db.close()
+        await run_in_threadpool(db.close)
 
 
 async def start_job_sync_loop() -> None:

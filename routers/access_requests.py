@@ -15,21 +15,22 @@ from typing import Optional
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from audit import log_action
 from auth import get_current_user
 from database import get_db
-from models import CameraAccess, CameraAccessRequest, User
-from routers import cameras as cameras_mod
+from models import CameraAccessRequest, CameraOwnership, Organization, User
+from services import camera_backend
 from routers.auth import _rate_limit
 from schemas import utc_iso
 from services.access_request_notifier import notify_decision, notify_new_request
 from services.billing_v2 import assert_camera_unlocked
-import permissions.settings as perm_settings
-from permissions.gate import perm_gate
-from permissions.shadow import org_id_of
+from permissions.engine import camera_relation, check_user_and_org, member_actions
+from permissions.gate import require_perm
+from permissions.writes import InvariantError, ensure_org, grant_to_user
 
 router = APIRouter(prefix="/access-requests", tags=["access-requests"])
 logger = logging.getLogger(__name__)
@@ -48,13 +49,13 @@ async def _all_cameras() -> list[dict]:
 
     查「這台相機系統裡有沒有」不能用請求者自己的 token —— 他看不到別人的相機，
     這正是要查的情況。取不到清單時拋 502，不要回「不存在」：那會讓前端接著建立重複的相機。"""
-    tok = await cameras_mod._get_admin_camera_token()
+    tok = await camera_backend._get_admin_camera_token()
     if not tok:
         raise HTTPException(502, detail={"code": "CAMERA_BACKEND_UNAVAILABLE", "message": "暫時查不到相機資料，請稍後再試"})
     try:
         async with httpx.AsyncClient(timeout=15) as client:
             resp = await client.get(
-                f"{cameras_mod.CAMERA_BACKEND_URL}/api/cameras",
+                f"{camera_backend.CAMERA_BACKEND_URL}/api/cameras",
                 headers={"Authorization": f"Bearer {tok}"},
                 params={"limit": 1000},
             )
@@ -84,7 +85,7 @@ def find_camera(cameras: list[dict], ip_address: Optional[str], port: Optional[i
 
 
 def _has_access(db: Session, user: User, camera_id: int) -> bool:
-    allowed = cameras_mod.get_allowed_camera_ids(user, db)
+    allowed = camera_backend.get_allowed_camera_ids(user, db)
     return allowed is None or camera_id in allowed
 
 
@@ -96,26 +97,23 @@ def _pending(db: Session, user_id: int, camera_id: int) -> Optional[CameraAccess
     ).order_by(CameraAccessRequest.id.desc()).first()
 
 
-def approver_ids(db: Session, camera_id: int) -> list[int]:
-    """可核准這台相機請求的人：全功能管理者 ＋ 所有啟用中的 symotus_admin。"""
-    ids = {a.user_id for a in db.query(CameraAccess).filter(
-        CameraAccess.camera_id == camera_id,
-        CameraAccess.permission_level == "full",
-    ).all()}
-    ids |= {u.id for u in db.query(User).filter(
-        User.role == "symotus_admin", User.is_active == True,  # noqa: E712
-    ).all()}
-    return sorted(ids)
-
-
 def _can_decide(db: Session, user: User, camera_id: int) -> bool:
-    if user.role == "symotus_admin":
-        return True
-    return db.query(CameraAccess).filter(
-        CameraAccess.camera_id == camera_id,
-        CameraAccess.user_id == user.id,
-        CameraAccess.permission_level == "full",
-    ).first() is not None
+    """能處理這台相機請求的人：平台或負責的二房東，且職務有「授權」權限。"""
+    relation, _level = camera_relation(db, user, camera_id)
+    if relation not in ("platform", "owner_reseller"):
+        return False
+    org = db.get(Organization, user.org_id)
+    return "grant" in (member_actions(db, user, org) or frozenset())
+
+
+def approver_ids(db: Session, camera_id: int) -> list[int]:
+    """這台相機的請求要通知誰。"""
+    own = db.get(CameraOwnership, camera_id)
+    orgs = [o.id for o in db.query(Organization).filter(Organization.tier == "admin").all()]
+    if own is not None and own.reseller_org_id:
+        orgs.append(own.reseller_org_id)
+    return sorted(u.id for u in db.query(User).filter(User.org_id.in_(orgs), User.is_active.is_(True)).all()
+                  if _can_decide(db, u, camera_id))
 
 
 # ── 查詢：這台相機存在嗎、我有沒有權限 ────────────────────────────────────────
@@ -141,11 +139,11 @@ async def lookup_camera(
     if not cam or cam.get("id") is None:
         return {"exists": False}
     camera_id = int(cam["id"])
-    if _has_access(db, current_user, camera_id):
+    if await run_in_threadpool(_has_access, db, current_user, camera_id):
         return {"exists": True, "camera_id": camera_id, "has_access": True,
                 "camera_name": cam.get("name")}
-    return {"exists": True, "camera_id": camera_id, "has_access": False,
-            "request_pending": _pending(db, current_user.id, camera_id) is not None}
+    pending = await run_in_threadpool(_pending, db, current_user.id, camera_id)
+    return {"exists": True, "camera_id": camera_id, "has_access": False, "request_pending": pending is not None}
 
 
 # ── 送出請求 ──────────────────────────────────────────────────────────────────
@@ -162,34 +160,45 @@ async def create_access_request(
     current_user: User = Depends(get_current_user),
 ):
     _rate_limit(request, "access_request_create", 10)
-    if _has_access(db, current_user, body.camera_id):
-        raise HTTPException(400, detail={"code": "ALREADY_HAS_ACCESS", "message": "您已經有這台相機的權限"})
 
-    existing = _pending(db, current_user.id, body.camera_id)
-    if existing:
-        return {"id": existing.id, "status": "pending", "reused": True}
+    def reuse_existing():
+        if _has_access(db, current_user, body.camera_id):
+            raise HTTPException(400, detail={"code": "ALREADY_HAS_ACCESS", "message": "您已經有這台相機的權限"})
+
+        existing = _pending(db, current_user.id, body.camera_id)
+        if existing:
+            return {"id": existing.id, "status": "pending", "reused": True}
+        return None
+
+    reused = await run_in_threadpool(reuse_existing)
+    if reused:
+        return reused
 
     cam = next((c for c in await _all_cameras() if c.get("id") == body.camera_id), None)
     if not cam:
         raise HTTPException(404, "相機不存在")
-    # 計費 v2：鎖定中的相機不開放新的存取（與接受分享連結同一條規則）
-    assert_camera_unlocked(db, current_user, body.camera_id)
 
-    req = CameraAccessRequest(
-        camera_id=body.camera_id,
-        camera_name=cam.get("name") or f"相機 #{body.camera_id}",
-        requester_id=current_user.id,
-        note=(body.note or "").strip() or None,
-        status="pending",
-    )
-    db.add(req)
-    db.flush()
-    log_action(db, current_user, "camera_access_request", "camera_access_request", req.id,
-               f"camera_id={body.camera_id}")
-    db.commit()
+    def create():
+        # 計費 v2：鎖定中的相機不開放新的存取（與接受分享連結同一條規則）
+        assert_camera_unlocked(db, current_user, body.camera_id)
 
-    notify_new_request(db, approver_ids(db, body.camera_id), _display_name(current_user), req.camera_name)
-    return {"id": req.id, "status": "pending"}
+        req = CameraAccessRequest(
+            camera_id=body.camera_id,
+            camera_name=cam.get("name") or f"相機 #{body.camera_id}",
+            requester_id=current_user.id,
+            note=(body.note or "").strip() or None,
+            status="pending",
+        )
+        db.add(req)
+        db.flush()
+        log_action(db, current_user, "camera_access_request", "camera_access_request", req.id,
+                   f"camera_id={body.camera_id}")
+        db.commit()
+
+        notify_new_request(db, approver_ids(db, body.camera_id), _display_name(current_user), req.camera_name)
+        return {"id": req.id, "status": "pending"}
+
+    return await run_in_threadpool(create)
 
 
 # ── 待我處理的請求 ────────────────────────────────────────────────────────────
@@ -199,15 +208,18 @@ def list_incoming(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """admin 看全部；其他人只看自己有全功能管理權限的相機。status=all 連已處理的一起回（最近 100 筆）。"""
+    """平台看全部；二房東只看自己負責的相機；其他人沒有可處理的請求。
+    status=all 連已處理的一起回（最近 100 筆）。"""
+    org, problem = check_user_and_org(db, current_user)
+    if problem or org is None or org.tier == "end_user" \
+            or "grant" not in (member_actions(db, current_user, org) or frozenset()):
+        return []
     q = db.query(CameraAccessRequest)
     if status != "all":
         q = q.filter(CameraAccessRequest.status == status)
-    if current_user.role != "symotus_admin":
-        mine = [a.camera_id for a in db.query(CameraAccess).filter(
-            CameraAccess.user_id == current_user.id,
-            CameraAccess.permission_level == "full",
-        ).all()]
+    if org.tier != "admin":
+        mine = [o.camera_id for o in db.query(CameraOwnership).filter(
+            CameraOwnership.reseller_org_id == org.id).all()]
         if not mine:
             return []
         q = q.filter(CameraAccessRequest.camera_id.in_(mine))
@@ -235,10 +247,10 @@ class ApproveBody(BaseModel):
     permission_level: str = "photos_stream"
 
 
-def _load_for_decision(db: Session, req_id: int, current_user: User, check_perm: bool = True) -> CameraAccessRequest:
+def _load_for_decision(db: Session, req_id: int, current_user: User) -> CameraAccessRequest:
     req = db.query(CameraAccessRequest).filter(CameraAccessRequest.id == req_id).first()
-    # 無權處理的人不該知道這筆請求存在 → 一律 404（check_perm=False 時權限已由 perm_gate 判斷）
-    if not req or (check_perm and not _can_decide(db, current_user, req.camera_id)):
+    # 無權處理的人不該知道這筆請求存在 → 一律 404
+    if not req or not _can_decide(db, current_user, req.camera_id):
         raise HTTPException(404, "請求不存在")
     if req.status != "pending":
         raise HTTPException(409, detail={"code": "REQUEST_ALREADY_DECIDED", "message": "這筆請求已經處理過了"})
@@ -246,61 +258,43 @@ def _load_for_decision(db: Session, req_id: int, current_user: User, check_perm:
 
 
 @router.post("/{req_id}/approve")
-async def approve_access_request(
+def approve_access_request(
     req_id: int,
     body: ApproveBody,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    # async：LINE 推播要排進 running loop（同步 handler 跑在 threadpool，沒有 loop 可排）
     if body.permission_level not in PERMISSION_LEVELS:
         raise HTTPException(400, "未知的權限模式")
-    # 影子比對：核准申請 → 新規則的 grant（相機授權給申請者所屬的組織）
-    _req0 = db.query(CameraAccessRequest).filter(CameraAccessRequest.id == req_id).first()
-    if _req0 is None and perm_settings.get_engine_mode() == "new":
-        # new 模式：請求不存在不該被 perm_gate 判成 403（missing_target），維持舊行為回 404
-        raise HTTPException(404, "請求不存在")
-    with perm_gate(db, current_user, "grant", _req0.camera_id if _req0 else None,
-                   target_org_id=org_id_of(db, _req0.requester_id) if _req0 else None,
-                   path="POST /access-requests/{id}/approve") as g:
-        # req 後面還要用；new 模式略過 _can_decide（權限已由 perm_gate 判斷），仍保留 404／409 狀態檢查
-        req = _load_for_decision(db, req_id, current_user, check_perm=g.legacy)
+    req = _load_for_decision(db, req_id, current_user)
     requester = db.query(User).filter(User.id == req.requester_id).first()
     if not requester or not requester.is_active:
         raise HTTPException(400, "請求者的帳號已停用或不存在")
 
-    access = db.query(CameraAccess).filter(
-        CameraAccess.user_id == requester.id,
-        CameraAccess.camera_id == req.camera_id,
-    ).first()
-    if access:
-        access.permission_level = body.permission_level
-        access.granted_by = current_user.id
-        access.invitation_id = 0
-    else:
-        db.add(CameraAccess(
-            camera_id=req.camera_id, user_id=requester.id, granted_by=current_user.id,
-            permission_level=body.permission_level,
-            invitation_id=0,  # 非邀請來源（哨兵，撤銷分享連結時不會被 NULL fallback 帶走）
-        ))
+    # 沒有上層的 end_user：核准的人成為他的上層，並替他建立客戶組織（與接受分享連結同一條規則）
+    if requester.role == "end_user" and requester.org_id is None and not requester.reseller_id:
+        requester.reseller_id = current_user.id
+    ensure_org(db, requester)
+    require_perm(db, current_user, "grant", req.camera_id, target_org_id=requester.org_id)
+    try:
+        level = grant_to_user(db, req.camera_id, requester, body.permission_level, by=current_user)
+    except InvariantError as e:
+        db.rollback()
+        raise HTTPException(400, str(e))
     req.status = "approved"
-    req.permission_level = body.permission_level
+    req.permission_level = level
     req.decided_by = current_user.id
     req.decided_at = datetime.utcnow()
-    # 從屬樹回填：與接受分享連結同一條規則
-    if requester.role == "end_user" and not requester.reseller_id \
-            and current_user.role in ("reseller", "symotus_admin"):
-        requester.reseller_id = current_user.id
     log_action(db, current_user, "approve_camera_access_request", "camera_access_request", req.id,
-               f"camera_id={req.camera_id} requester={requester.id} level={body.permission_level}")
+               f"camera_id={req.camera_id} requester={requester.id} level={level}")
     db.commit()
 
     notify_decision(db, requester.id, req.camera_name or f"相機 #{req.camera_id}", True, req.camera_id)
-    return {"id": req.id, "status": "approved", "permission_level": body.permission_level}
+    return {"id": req.id, "status": "approved", "permission_level": level}
 
 
 @router.post("/{req_id}/reject")
-async def reject_access_request(
+def reject_access_request(
     req_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),

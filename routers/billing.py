@@ -16,6 +16,7 @@ from typing import Literal, Optional
 
 import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy.exc import IntegrityError
@@ -26,7 +27,7 @@ from auth import get_current_user, require_role
 from database import get_db
 from models import (
     BillingBill, BillingPaymentReceipt, BillingPaymentReport, BillingPaymentReportBill,
-    BillingPlanV2, BillingSetting, BillingSubscriptionV2, CameraAccess, User,
+    BillingPlanV2, BillingSetting, BillingSubscriptionV2, CameraOwnership, User,
 )
 from services.billing_dates import (
     due_date_of, has_term, next_bill_date_after, overdue_days, taipei_date_to_utc_naive, taipei_today, term_end_of, valid_combo,
@@ -199,7 +200,7 @@ def _maybe_resume(db: Session, sub_ids, today: date, actor: User) -> list[int]:
 
 async def _resolve_camera(camera_id: int) -> tuple[Optional[str], Optional[str]]:
     """用 admin token 取相機名稱與 NAS serial（快照與鎖定 /nas/image 用）。失敗回 (None, None)。"""
-    from routers.cameras import CAMERA_BACKEND_URL, _get_admin_camera_token
+    from services.camera_backend import CAMERA_BACKEND_URL, _get_admin_camera_token
     tok = await _get_admin_camera_token()
     if not tok:
         return None, None
@@ -218,7 +219,7 @@ async def _resolve_camera(camera_id: int) -> tuple[Optional[str], Optional[str]]
 
 
 async def _fetch_all_cameras() -> list[dict]:
-    from routers.cameras import CAMERA_BACKEND_URL, _get_admin_camera_token
+    from services.camera_backend import CAMERA_BACKEND_URL, _get_admin_camera_token
     tok = await _get_admin_camera_token()
     if not tok:
         return []
@@ -230,11 +231,22 @@ async def _fetch_all_cameras() -> list[dict]:
     return r.json().get("cameras", [])
 
 
-async def _ensure_serial(db: Session, sub: BillingSubscriptionV2) -> None:
-    if sub.camera_serial:
-        return
-    name, serial = await _resolve_camera(sub.camera_id)
-    if serial:
+async def _missing_snapshot(db: Session, sub_id: int) -> tuple[Optional[str], Optional[str]]:
+    """訂閱還沒記到序號時，先向 Camera Backend 查名稱與序號。
+
+    要在鎖住訂閱列之前呼叫：連外期間不該握著資料列鎖。"""
+    def camera_without_serial() -> Optional[int]:
+        row = db.query(BillingSubscriptionV2.camera_id, BillingSubscriptionV2.camera_serial).filter(
+            BillingSubscriptionV2.id == sub_id).first()
+        return row.camera_id if row and not row.camera_serial else None
+
+    camera_id = await run_in_threadpool(camera_without_serial)
+    return (None, None) if camera_id is None else await _resolve_camera(camera_id)
+
+
+def _fill_snapshot(sub: BillingSubscriptionV2, snapshot: tuple[Optional[str], Optional[str]]) -> None:
+    name, serial = snapshot
+    if serial and not sub.camera_serial:
         sub.camera_serial = serial
     if name and not sub.camera_name:
         sub.camera_name = name
@@ -384,25 +396,29 @@ def list_resellers(db: Session = Depends(get_db), _: User = Depends(ADMIN)):
 
 @router.get("/admin/unsubscribed-cameras")
 async def unsubscribed_cameras(db: Session = Depends(get_db), _: User = Depends(ADMIN)):
-    """尚未納管的相機（沒有 scheduled/active/suspended 訂閱）＋ 可能的付款人（持自我配對 grant 的 reseller）。"""
+    """尚未納管的相機（沒有 scheduled/active/suspended 訂閱）＋ 可能的付款人（負責這台相機的二房東組織成員）。"""
     cams = await _fetch_all_cameras()
-    open_ids = {r[0] for r in db.query(BillingSubscriptionV2.camera_id)
-                .filter(BillingSubscriptionV2.status.in_(OPEN_STATUSES)).all()}
-    lock_map = get_lock_map(db)
-    resellers = {u.id: u.username for u in db.query(User).filter(User.role == "reseller").all()}
-    owners: dict[int, list[dict]] = {}
-    for a in db.query(CameraAccess).filter(CameraAccess.granted_by == CameraAccess.user_id).all():
-        if a.user_id in resellers:
-            owners.setdefault(a.camera_id, []).append({"id": a.user_id, "username": resellers[a.user_id]})
-    out = []
-    for c in cams:
-        cid = c.get("id")
-        if cid is None or cid in open_ids:
-            continue
-        out.append({"camera_id": cid, "camera_name": c.get("name") or f"相機 #{cid}",
-                    "locked": (lock_map.get(cid) or {}).get("state"),
-                    "owners": owners.get(cid, [])})
-    return out
+
+    def build():
+        open_ids = {r[0] for r in db.query(BillingSubscriptionV2.camera_id)
+                    .filter(BillingSubscriptionV2.status.in_(OPEN_STATUSES)).all()}
+        lock_map = get_lock_map(db)
+        members: dict[int, list[dict]] = {}
+        for u in db.query(User).filter(User.role == "reseller", User.org_id.isnot(None)).order_by(User.id).all():
+            members.setdefault(u.org_id, []).append({"id": u.id, "username": u.username})
+        owners = {o.camera_id: members.get(o.reseller_org_id, []) for o in
+                  db.query(CameraOwnership).filter(CameraOwnership.reseller_org_id.isnot(None)).all()}
+        out = []
+        for c in cams:
+            cid = c.get("id")
+            if cid is None or cid in open_ids:
+                continue
+            out.append({"camera_id": cid, "camera_name": c.get("name") or f"相機 #{cid}",
+                        "locked": (lock_map.get(cid) or {}).get("state"),
+                        "owners": owners.get(cid, [])})
+        return out
+
+    return await run_in_threadpool(build)
 
 
 @router.get("/admin/subscriptions")
@@ -442,25 +458,28 @@ def get_subscription(sub_id: int, db: Session = Depends(get_db), _: User = Depen
 @router.post("/admin/subscriptions")
 async def create_subscriptions(body: SubscriptionIn, db: Session = Depends(get_db), me: User = Depends(ADMIN)):
     today = taipei_today()
-    customer = db.query(User).filter(User.id == body.customer_id).first()
-    if not customer or customer.role != "reseller" or not customer.is_active:
-        raise HTTPException(422, "付款人必須是啟用中的 reseller")
-    plan = db.query(BillingPlanV2).filter(BillingPlanV2.id == body.plan_id).first()
-    if not plan or not plan.is_active:
-        raise HTTPException(422, "方案不存在或已停用")
-    if body.start_date < today - timedelta(days=MAX_BACKDATE_DAYS):
-        raise HTTPException(422, f"起始日最多回溯 {MAX_BACKDATE_DAYS} 天")
-    if len(set(body.camera_ids)) != len(body.camera_ids):
-        raise HTTPException(422, "相機重複")
 
-    results = []
-    for cid in body.camera_ids:
-        if db.query(BillingSubscriptionV2).filter(
-                BillingSubscriptionV2.camera_id == cid,
-                BillingSubscriptionV2.status.in_(OPEN_STATUSES)).first():
-            results.append({"camera_id": cid, "ok": False, "error": "這台相機已有生效中的訂閱"})
-            continue
-        name, serial = await _resolve_camera(cid)
+    def validate():
+        customer = db.query(User).filter(User.id == body.customer_id).first()
+        if not customer or customer.role != "reseller" or not customer.is_active:
+            raise HTTPException(422, "付款人必須是啟用中的 reseller")
+        plan = db.query(BillingPlanV2).filter(BillingPlanV2.id == body.plan_id).first()
+        if not plan or not plan.is_active:
+            raise HTTPException(422, "方案不存在或已停用")
+        if body.start_date < today - timedelta(days=MAX_BACKDATE_DAYS):
+            raise HTTPException(422, f"起始日最多回溯 {MAX_BACKDATE_DAYS} 天")
+        if len(set(body.camera_ids)) != len(body.camera_ids):
+            raise HTTPException(422, "相機重複")
+        return customer, plan
+
+    customer, plan = await run_in_threadpool(validate)
+
+    def has_open(cid: int) -> bool:
+        return db.query(BillingSubscriptionV2.id).filter(
+            BillingSubscriptionV2.camera_id == cid,
+            BillingSubscriptionV2.status.in_(OPEN_STATUSES)).first() is not None
+
+    def create_one(cid: int, name: Optional[str], serial: Optional[str]) -> dict:
         sub = BillingSubscriptionV2(
             camera_id=cid, camera_name=name or f"相機 #{cid}", camera_serial=serial,
             customer_id=customer.id, plan_id=plan.id, plan_name=plan.name,
@@ -479,8 +498,7 @@ async def create_subscriptions(body: SubscriptionIn, db: Session = Depends(get_d
             db.flush()
         except IntegrityError:
             db.rollback()
-            results.append({"camera_id": cid, "ok": False, "error": "這台相機已有生效中的訂閱"})
-            continue
+            return {"camera_id": cid, "ok": False, "error": "這台相機已有生效中的訂閱"}
         log_action(db, me, "billing.subscription.create", "billing_subscription", sub.id,
                    f"camera={cid} customer={customer.id} plan={plan.id} price={sub.price} start={sub.start_date}")
         if sub.one_time_fee:
@@ -509,8 +527,16 @@ async def create_subscriptions(body: SubscriptionIn, db: Session = Depends(get_d
                 log_action(db, me, "billing.bill.mark_paid", "billing_subscription", sub.id,
                            f"backfill {marked} bills")
             db.commit()
-        results.append({"camera_id": cid, "ok": True, "subscription_id": sub.id,
-                        "bills_created": created, "bills_marked_paid": marked})
+        return {"camera_id": cid, "ok": True, "subscription_id": sub.id,
+                "bills_created": created, "bills_marked_paid": marked}
+
+    results = []
+    for cid in body.camera_ids:
+        if await run_in_threadpool(has_open, cid):
+            results.append({"camera_id": cid, "ok": False, "error": "這台相機已有生效中的訂閱"})
+            continue
+        name, serial = await _resolve_camera(cid)
+        results.append(await run_in_threadpool(create_one, cid, name, serial))
     invalidate_lock_cache()
     return {"results": results}
 
@@ -522,20 +548,20 @@ def _load_sub_for_update(db: Session, sub_id: int) -> BillingSubscriptionV2:
     return s
 
 
-async def _suspend(db: Session, sub_id: int, me: User) -> BillingSubscriptionV2:
+def _suspend(db: Session, sub_id: int, me: User, snapshot: tuple) -> BillingSubscriptionV2:
     s = _load_sub_for_update(db, sub_id)
     if s.status != "active":
         raise HTTPException(409, f"目前狀態為 {s.status}，無法暫停")
     s.status = "suspended"
     s.suspended_at = datetime.utcnow()
-    await _ensure_serial(db, s)
+    _fill_snapshot(s, snapshot)
     log_action(db, me, "billing.subscription.suspend", "billing_subscription", s.id, f"camera={s.camera_id}")
     db.commit()
     invalidate_lock_cache()
     return s
 
 
-async def _end_sub(db: Session, sub_id: int, body: EndIn, me: User) -> BillingSubscriptionV2:
+def _end_sub(db: Session, sub_id: int, body: EndIn, me: User, snapshot: tuple) -> BillingSubscriptionV2:
     s = _load_sub_for_update(db, sub_id)
     if s.status not in OPEN_STATUSES:
         raise HTTPException(409, f"目前狀態為 {s.status}，無法結束")
@@ -555,7 +581,7 @@ async def _end_sub(db: Session, sub_id: int, body: EndIn, me: User) -> BillingSu
     s.ended_at = taipei_date_to_utc_naive(today)
     s.end_reason = body.reason
     s.cancel_at = None
-    await _ensure_serial(db, s)
+    _fill_snapshot(s, snapshot)
     voided = [b for b, a in body.bill_actions.items() if a == "void"]
     log_action(db, me, "billing.subscription.end", "billing_subscription", s.id,
                f"camera={s.camera_id} reason={body.reason} voided={voided}")
@@ -566,8 +592,9 @@ async def _end_sub(db: Session, sub_id: int, body: EndIn, me: User) -> BillingSu
 
 @router.post("/admin/subscriptions/{sub_id}/suspend")
 async def suspend_subscription(sub_id: int, db: Session = Depends(get_db), me: User = Depends(ADMIN)):
-    s = await _suspend(db, sub_id, me)
-    return _sub_out(db, s, taipei_today())
+    snapshot = await _missing_snapshot(db, sub_id)
+    return await run_in_threadpool(
+        lambda: _sub_out(db, _suspend(db, sub_id, me, snapshot), taipei_today()))
 
 
 @router.post("/admin/subscriptions/{sub_id}/resume")
@@ -585,8 +612,9 @@ def resume_subscription(sub_id: int, db: Session = Depends(get_db), me: User = D
 
 @router.post("/admin/subscriptions/{sub_id}/end")
 async def end_subscription(sub_id: int, body: EndIn, db: Session = Depends(get_db), me: User = Depends(ADMIN)):
-    s = await _end_sub(db, sub_id, body, me)
-    return _sub_out(db, s, taipei_today())
+    snapshot = await _missing_snapshot(db, sub_id)
+    return await run_in_threadpool(
+        lambda: _sub_out(db, _end_sub(db, sub_id, body, me, snapshot), taipei_today()))
 
 
 @router.post("/admin/subscriptions/{sub_id}/schedule-cancel")
@@ -819,13 +847,15 @@ async def overdue_apply(body: OverdueApplyIn, db: Session = Depends(get_db), me:
             results.append({"subscription_id": a.subscription_id, "ok": True, "action": "none"})
             continue
         try:
+            snapshot = await _missing_snapshot(db, a.subscription_id)
             if a.action == "suspend":
-                await _suspend(db, a.subscription_id, me)
+                await run_in_threadpool(_suspend, db, a.subscription_id, me, snapshot)
             else:
-                await _end_sub(db, a.subscription_id, EndIn(reason="non_payment", bill_actions=a.bill_actions), me)
+                await run_in_threadpool(_end_sub, db, a.subscription_id,
+                                        EndIn(reason="non_payment", bill_actions=a.bill_actions), me, snapshot)
             results.append({"subscription_id": a.subscription_id, "ok": True, "action": a.action})
         except HTTPException as e:
-            db.rollback()
+            await run_in_threadpool(db.rollback)
             detail = e.detail if isinstance(e.detail, str) else str(e.detail)
             results.append({"subscription_id": a.subscription_id, "ok": False, "action": a.action,
                             "error": detail})
@@ -923,37 +953,40 @@ async def create_payment_report(
         if not receipt_type:
             raise HTTPException(422, "收據只接受 jpg、png、pdf")
 
-    pending_count = db.query(BillingPaymentReport).filter(
-        BillingPaymentReport.customer_id == me.id, BillingPaymentReport.status == "pending").count()
-    if pending_count >= MAX_PENDING_REPORTS:
-        raise HTTPException(409, f"待確認的付款回報已達 {MAX_PENDING_REPORTS} 份，請等候確認")
+    def save():
+        pending_count = db.query(BillingPaymentReport).filter(
+            BillingPaymentReport.customer_id == me.id, BillingPaymentReport.status == "pending").count()
+        if pending_count >= MAX_PENDING_REPORTS:
+            raise HTTPException(409, f"待確認的付款回報已達 {MAX_PENDING_REPORTS} 份，請等候確認")
 
-    bills = _lock_bills(db, ids)
-    if set(ids) - {b.id for b in bills.values() if b.customer_id == me.id}:
-        raise HTTPException(404, "帳單不存在")
-    paid = [b.id for b in bills.values() if b.status != "unpaid"]
-    if paid:
-        raise HTTPException(409, {"code": "BILL_NOT_UNPAID", "bill_ids": paid,
-                                  "message": "部分帳單已收款或已作廢"})
-    busy = [b.id for b in bills.values() if b.pending_report_id]
-    if busy:
-        raise HTTPException(409, {"code": "BILL_IN_PENDING_REPORT", "bill_ids": busy,
-                                  "message": "部分帳單已在另一份待確認的回報中"})
+        bills = _lock_bills(db, ids)
+        if set(ids) - {b.id for b in bills.values() if b.customer_id == me.id}:
+            raise HTTPException(404, "帳單不存在")
+        paid = [b.id for b in bills.values() if b.status != "unpaid"]
+        if paid:
+            raise HTTPException(409, {"code": "BILL_NOT_UNPAID", "bill_ids": paid,
+                                      "message": "部分帳單已收款或已作廢"})
+        busy = [b.id for b in bills.values() if b.pending_report_id]
+        if busy:
+            raise HTTPException(409, {"code": "BILL_IN_PENDING_REPORT", "bill_ids": busy,
+                                      "message": "部分帳單已在另一份待確認的回報中"})
 
-    r = BillingPaymentReport(customer_id=me.id, paid_on=paid_on, amount=amount, method=method,
-                             account_last5=last5, note=note, status="pending")
-    db.add(r)
-    db.flush()
-    for b in bills.values():
-        db.add(BillingPaymentReportBill(report_id=r.id, bill_id=b.id, amount_snapshot=b.amount))
-        b.pending_report_id = r.id
-    if receipt_data:
-        db.add(BillingPaymentReceipt(report_id=r.id, content_type=receipt_type, data=receipt_data,
-                                     sha256=hashlib.sha256(receipt_data).hexdigest()))
-    log_action(db, me, "billing.report.create", "billing_report", r.id,
-               f"bills={ids} amount={amount} method={method} receipt={bool(receipt_data)}")
-    db.commit()
-    return _report_out(db, r, today)
+        r = BillingPaymentReport(customer_id=me.id, paid_on=paid_on, amount=amount, method=method,
+                                 account_last5=last5, note=note, status="pending")
+        db.add(r)
+        db.flush()
+        for b in bills.values():
+            db.add(BillingPaymentReportBill(report_id=r.id, bill_id=b.id, amount_snapshot=b.amount))
+            b.pending_report_id = r.id
+        if receipt_data:
+            db.add(BillingPaymentReceipt(report_id=r.id, content_type=receipt_type, data=receipt_data,
+                                         sha256=hashlib.sha256(receipt_data).hexdigest()))
+        log_action(db, me, "billing.report.create", "billing_report", r.id,
+                   f"bills={ids} amount={amount} method={method} receipt={bool(receipt_data)}")
+        db.commit()
+        return _report_out(db, r, today)
+
+    return await run_in_threadpool(save)
 
 
 @router.get("/my/payment-reports")

@@ -9,8 +9,9 @@ from datetime import datetime
 
 import pytest
 
-from routers import jobs as jobs_module
-from routers.jobs import parse_spark_completed_at
+from services import spark_jobs
+from routers import gdrive as gdrive_routes, video_share
+from services.spark_jobs import parse_spark_completed_at
 
 
 class FakeJob:
@@ -65,11 +66,11 @@ def _patch_spark(monkeypatch, by_job_id):
                 return _FakeResponse(404, {})
             return _FakeResponse(200, payload)
 
-    monkeypatch.setattr(jobs_module.httpx, "AsyncClient", _FakeClient)
+    monkeypatch.setattr(spark_jobs.httpx, "AsyncClient", _FakeClient)
 
 
 def _run(db, jobs):
-    asyncio.run(jobs_module._sync_jobs_with_spark(db, jobs))
+    asyncio.run(spark_jobs._sync_jobs_with_spark(db, jobs))
 
 
 class TestParseSparkCompletedAt:
@@ -252,6 +253,8 @@ class TestUpdateJobPutVerifiesTerminalStatusWithSpark:
         from routers.jobs import router as jobs_router
         a = FastAPI()
         a.include_router(jobs_router)
+        a.include_router(gdrive_routes.router)
+        a.include_router(video_share.router)
         return a
 
     @pytest.fixture()
@@ -291,7 +294,7 @@ class TestUpdateJobPutVerifiesTerminalStatusWithSpark:
         _patch_spark(monkeypatch, {"put-lying": {"status": "processing", "percent_complete": 40}})
 
         import logging
-        with caplog.at_level(logging.WARNING, logger="routers.jobs"):
+        with caplog.at_level(logging.WARNING, logger="services.spark_jobs"):
             r = client.put("/jobs/put-lying", json={"status": "completed", "percent_complete": 100},
                             headers=auth_headers(user))
         assert r.status_code == 200
@@ -318,10 +321,10 @@ class TestUpdateJobPutVerifiesTerminalStatusWithSpark:
             async def get(self, *a, **kw):
                 raise RuntimeError("spark unreachable")
 
-        monkeypatch.setattr(jobs_module.httpx, "AsyncClient", _Boom)
+        monkeypatch.setattr(spark_jobs.httpx, "AsyncClient", _Boom)
 
         import logging
-        with caplog.at_level(logging.WARNING, logger="routers.jobs"):
+        with caplog.at_level(logging.WARNING, logger="services.spark_jobs"):
             r = client.put("/jobs/put-unreachable", json={"status": "completed", "percent_complete": 100},
                             headers=auth_headers(user))
         assert r.status_code == 200
@@ -348,7 +351,7 @@ class TestUpdateJobPutVerifiesTerminalStatusWithSpark:
             async def get(self, *a, **kw):
                 raise AssertionError("非終態 PUT 不該查詢 Spark")
 
-        monkeypatch.setattr(jobs_module.httpx, "AsyncClient", _Boom)
+        monkeypatch.setattr(spark_jobs.httpx, "AsyncClient", _Boom)
 
         r = client.put("/jobs/put-processing", json={"status": "processing", "percent_complete": 55},
                         headers=auth_headers(user))
@@ -395,7 +398,7 @@ def test_terminal_jobs_are_not_queried(monkeypatch):
         async def get(self, *a, **kw):
             raise AssertionError("終態 job 不應查詢 Spark")
 
-    monkeypatch.setattr(jobs_module.httpx, "AsyncClient", _Boom)
+    monkeypatch.setattr(spark_jobs.httpx, "AsyncClient", _Boom)
     db = FakeDB()
 
     _run(db, [FakeJob("a", status="completed", percent_complete=100),

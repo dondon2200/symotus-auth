@@ -10,8 +10,39 @@ env:
   REGISTRY: ghcr.io
 
 jobs:
+  # 映像推上去就會觸發正式站部署，所以測試不過就不建映像
+  test:
+    name: Tests & Dependency Audit
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"   # 與 Dockerfile 一致
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      # TEST_PG_URL：tests/test_schema_migrations.py 用真的 PostgreSQL 跑 migration
+      - name: Pytest
+        env:
+          TEST_PG_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+        run: python -m pytest -q
+      # 只回報不擋：新弱點公布的時間與我們的改動無關，不該讓當天的部署卡住
+      - name: Dependency audit (report only)
+        continue-on-error: true
+        run: pip install -q pip-audit && pip-audit -r requirements.txt
+
   build-docker:
     name: Build & Push Auth Image
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -31,7 +62,7 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ env.AUTH_IMAGE }}
           tags: |
-            type=sha,prefix=
+            type=sha,prefix=,format=long
             type=raw,value=latest,enable={{is_default_branch}}
       - name: Compute build version
         id: ver
@@ -68,6 +99,8 @@ jobs:
           token: ${{ secrets.DEPLOY_DISPATCH_TOKEN }}
           repository: ${{ github.repository_owner }}/symotus-frontend
           event-type: deploy
+          # 指定剛建好的這一版；部署端會沿用正在跑的前端版本
+          client-payload: '{"auth_sha": "${{ github.sha }}"}'
       - name: Warn if token missing
         if: steps.chk.outputs.has != 'yes'
         run: echo "::warning::未設定 DEPLOY_DISPATCH_TOKEN（需 repo scope PAT），已略過自動部署。請手動在 symotus-frontend 觸發 deploy。"

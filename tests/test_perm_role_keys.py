@@ -1,17 +1,15 @@
 """角色政策功能鍵 → 新規則對應（規格 §7.3，S7）。"""
 import pytest
 
-import permissions.settings as ps
 from permissions.role_keys import ROLE_KEYS, role_key_allows
 from permissions.writes import add_reseller_customer, create_org, grant_camera, set_member, set_ownership
-from role_policies import CATALOGUE, role_allows
+from role_policies import DESCRIPTIONS, role_allows
 from tests.perm_helpers import add_user, make_factory
 
 
 @pytest.fixture()
-def s(monkeypatch):
-    factory = make_factory(); monkeypatch.setattr(ps, "session_factory", factory); ps.invalidate()
-    s = factory(); yield s; s.close(); ps.invalidate()
+def s():
+    s = make_factory()(); yield s; s.close()
 
 
 def _member(s, tier, job_role, uid=1, role="end_user"):
@@ -20,8 +18,8 @@ def _member(s, tier, job_role, uid=1, role="end_user"):
     return u
 
 
-def test_keys_match_catalogue():
-    assert set(ROLE_KEYS) == set(CATALOGUE) and len(ROLE_KEYS) == 12
+def test_every_key_has_description():
+    assert set(ROLE_KEYS) == set(DESCRIPTIONS) and len(ROLE_KEYS) == 12
 
 
 def test_installer_can_create_camera_but_not_invite(s):
@@ -79,27 +77,23 @@ def test_inactive_or_no_org_denied(s):
     assert not role_key_allows(s, "camera.create", u)
 
 
-def test_role_allows_switches_by_mode(s):
+def test_role_allows_follows_job_role(s):
     u = _member(s, "reseller", "reseller.installer", role="reseller")
-    assert role_allows(s, "account.invite", u)            # legacy：reseller 預設允許
-    ps.set_engine_mode(s, "new")
-    assert not role_allows(s, "account.invite", u)        # new：installer 沒有 members
+    assert not role_allows(s, "account.invite", u)        # installer 沒有 members
     assert role_allows(s, "camera.create", u)
 
 
-def test_jobs_can_view_all_follows_new_mode(s):
-    from routers.jobs import _can_view_all
+def test_jobs_can_view_all(s):
+    from services.job_access import _can_view_all
     a = _member(s, "admin", "admin.sysadmin", uid=2, role="end_user")
     r = _member(s, "reseller", "reseller.manager", uid=3, role="reseller")
-    ps.set_engine_mode(s, "new")
     assert _can_view_all(a, s)
     assert not _can_view_all(r, s)
 
 
-def test_require_feature_admin_not_allowed_still_403_in_new_mode(s):
+def test_require_feature_admin_not_allowed_still_403(s):
     from fastapi import HTTPException
     a = _member(s, "admin", "admin.sysadmin", uid=5, role="symotus_admin")
-    ps.set_engine_mode(s, "new")
     import inspect
     from role_policies import require_feature
     checker = require_feature("account.create", admin_allowed=False)

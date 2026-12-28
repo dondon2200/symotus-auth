@@ -1,13 +1,14 @@
 from fastapi import APIRouter, Depends, HTTPException, Header, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from typing import Optional
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from datetime import datetime, timedelta
-import httpx, secrets, time
+import httpx, logging, secrets, time
 
 from database import get_db
-from models import User, RefreshToken, InviteToken, CameraAccess, UserLineAccount, LineBindCode
+from models import User, RefreshToken, InviteToken, UserLineAccount, LineBindCode
 from schemas import LoginRequest, TokenResponse, RefreshRequest, OAuthCallbackRequest
 from auth import (hash_password, verify_password, create_access_token,
                   create_refresh_token, decode_token, get_current_user,
@@ -15,6 +16,10 @@ from auth import (hash_password, verify_password, create_access_token,
 from config import settings
 from audit import log_action
 from permissions.catalog import TIER_LEGACY_ROLE
+from permissions.writes import InvariantError, ensure_org, grant_to_user
+from share_guard import shareable_level
+
+logger = logging.getLogger(__name__)
 
 
 CAMERA_BACKEND_URL = "https://user.symotus.com"
@@ -47,11 +52,12 @@ async def get_camera_token(user_id: int, email: str, role: str, camera_email: Op
                 headers={"x-service-key": CAMERA_SERVICE_KEY},
                 json={"user_id": user_id, "email": actual_email, "role": to_backend_role(role)},
             )
-            print(f"[Camera token] {actual_email} -> {resp.status_code}: {resp.text[:100]}")
+            if resp.status_code != 200:
+                logger.warning("Camera Backend 換 token 失敗：HTTP %s", resp.status_code)
             if resp.status_code == 200:
                 return resp.json()
     except Exception as e:
-        print(f"[Camera token] Failed: {e}")
+        logger.warning("Camera Backend 換 token 失敗：%s", e)
     return {}
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -70,48 +76,41 @@ def _store_login_handoff(bundle: dict) -> str:
     return code
 
 
-# F-8：簡易記憶體限流（單一 auth 容器），擋登入/註冊/換碼爆破
-_rl_buckets: dict = {}   # "bucket:ip" -> [count, reset_at]
-
-def _rate_limit(request: Request, bucket: str, max_req: int, window: int = 60):
-    xff = request.headers.get("x-forwarded-for") or ""
-    ip = xff.split(",")[0].strip() or (request.client.host if request.client else "unknown")
-    key = f"{bucket}:{ip}"
-    now = time.time()
-    entry = _rl_buckets.get(key)
-    if not entry or now > entry[1]:
-        _rl_buckets[key] = [1, now + window]
-        return
-    if entry[0] >= max_req:
-        raise HTTPException(429, "請求過於頻繁，請稍後再試")
-    entry[0] += 1
+# F-8：記憶體限流（實作與用戶端 IP 判定見 services/rate_limit.py；這裡保留舊名給其他 router 匯入）
+from services.rate_limit import rate_limit as _rate_limit, _rl_buckets  # noqa: E402,F401
 
 
 @router.post("/login", response_model=TokenResponse)
 async def login(body: LoginRequest, request: Request, db: Session = Depends(get_db)):
     _rate_limit(request, "login", 10)
-    # username 精確比對維持原樣；email 改大小寫不敏感——pydantic EmailStr 建帳時已把
-    # 網域部分小寫化，帳號建立端（routers/invitations.py）也統一存小寫 email，若登入仍
-    # 精確比對，使用者用非儲存大小寫輸入 email 會查無此人。body.username 防護 None/空白。
-    username_input = body.username or ""
-    user = db.query(User).filter(
-        (User.username == username_input)
-        | (func.lower(User.email) == username_input.strip().casefold())
-    ).first()
-    if not user or not user.hashed_password or not verify_password(body.password, user.hashed_password):
-        raise HTTPException(status_code=401, detail="帳號或密碼錯誤")
-    if not user.is_active:
-        raise HTTPException(status_code=403, detail="帳號已停用")
 
-    # admin.symotus.com 入口僅限平台管理員
-    _check_admin_host(_get_host(request), user.role)
+    def sign_in():
+        # username 精確比對維持原樣；email 改大小寫不敏感——pydantic EmailStr 建帳時已把
+        # 網域部分小寫化，帳號建立端（routers/invitations.py）也統一存小寫 email，若登入仍
+        # 精確比對，使用者用非儲存大小寫輸入 email 會查無此人。body.username 防護 None/空白。
+        username_input = body.username or ""
+        user = db.query(User).filter(
+            (User.username == username_input)
+            | (func.lower(User.email) == username_input.strip().casefold())
+        ).first()
+        if not user or not user.hashed_password or not verify_password(body.password, user.hashed_password):
+            raise HTTPException(status_code=401, detail="帳號或密碼錯誤")
+        if not user.is_active:
+            raise HTTPException(status_code=403, detail="帳號已停用")
 
-    access_token = create_access_token(user, db)
-    refresh = create_refresh_token()
-    db.add(RefreshToken(user_id=user.id, token=refresh,
-        expires_at=datetime.utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)))
-    db.commit()
-    camera_tokens = await get_camera_token(user.id, user.email, user.role, user.camera_email)
+        # admin.symotus.com 入口僅限平台管理員
+        _check_admin_host(_get_host(request), user.role)
+
+        access_token = create_access_token(user, db)
+        refresh = create_refresh_token()
+        db.add(RefreshToken(user_id=user.id, token=refresh,
+            expires_at=datetime.utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)))
+        db.commit()
+        return access_token, refresh, (user.id, user.email, user.role, user.camera_email)
+
+    access_token, refresh, who = await run_in_threadpool(sign_in)
+
+    camera_tokens = await get_camera_token(*who)
     return TokenResponse(
         access_token=access_token,
         refresh_token=refresh,
@@ -122,24 +121,29 @@ async def login(body: LoginRequest, request: Request, db: Session = Depends(get_
 
 @router.post("/refresh", response_model=TokenResponse)
 async def refresh_token(body: RefreshRequest, db: Session = Depends(get_db)):
-    db_token = db.query(RefreshToken).filter(
-        RefreshToken.token == body.refresh_token,
-        RefreshToken.revoked == False,
-        RefreshToken.expires_at > datetime.utcnow(),
-    ).first()
-    if not db_token:
-        raise HTTPException(status_code=401, detail="Refresh token 無效或已過期")
-    user = db.query(User).filter(User.id == db_token.user_id, User.is_active == True).first()
-    if not user:
-        raise HTTPException(status_code=401, detail="User not found")
-    db_token.revoked = True
-    new_refresh = create_refresh_token()
-    db.add(RefreshToken(user_id=user.id, token=new_refresh,
-        expires_at=datetime.utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)))
-    db.commit()
-    camera_tokens = await get_camera_token(user.id, user.email, user.role, user.camera_email)
+    def rotate():
+        db_token = db.query(RefreshToken).filter(
+            RefreshToken.token == body.refresh_token,
+            RefreshToken.revoked == False,
+            RefreshToken.expires_at > datetime.utcnow(),
+        ).first()
+        if not db_token:
+            raise HTTPException(status_code=401, detail="Refresh token 無效或已過期")
+        user = db.query(User).filter(User.id == db_token.user_id, User.is_active == True).first()
+        if not user:
+            raise HTTPException(status_code=401, detail="User not found")
+        db_token.revoked = True
+        new_refresh = create_refresh_token()
+        db.add(RefreshToken(user_id=user.id, token=new_refresh,
+            expires_at=datetime.utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)))
+        db.commit()
+        return create_access_token(user, db), new_refresh, (user.id, user.email, user.role, user.camera_email)
+
+    access_token, new_refresh, who = await run_in_threadpool(rotate)
+
+    camera_tokens = await get_camera_token(*who)
     return TokenResponse(
-        access_token=create_access_token(user, db),
+        access_token=access_token,
         refresh_token=new_refresh,
         expires_in=settings.JWT_EXPIRE_MINUTES * 60,
         camera_access_token=camera_tokens.get("access_token"),
@@ -333,7 +337,7 @@ def google_url(invite_token: str = None):
     raise HTTPException(410, "第三方登入已停用")
 
 @router.post("/google/token", response_model=TokenResponse)
-async def google_token(body: OAuthCallbackRequest, request: Request, db: Session = Depends(get_db)):
+def google_token(body: OAuthCallbackRequest, request: Request, db: Session = Depends(get_db)):
     raise HTTPException(410, "第三方登入已停用")
 
 
@@ -344,7 +348,7 @@ def google_bind_url(current_user: User = Depends(get_current_user)):
 
 
 @router.post("/me/link/google")
-async def link_google(body: OAuthCallbackRequest, db: Session = Depends(get_db),
+def link_google(body: OAuthCallbackRequest, db: Session = Depends(get_db),
                       current_user: User = Depends(get_current_user)):
     raise HTTPException(410, "第三方登入已停用")
 
@@ -355,7 +359,7 @@ def line_url(response: Response, invite_token: str = None):
     raise HTTPException(410, "第三方登入已停用")
 
 @router.post("/line/token", response_model=TokenResponse)
-async def line_token(body: OAuthCallbackRequest, request: Request, db: Session = Depends(get_db)):
+def line_token(body: OAuthCallbackRequest, request: Request, db: Session = Depends(get_db)):
     """已停用：LINE 登入關閉，綁定改走 /auth/line/bind-start 一鍵綁定流程。"""
     raise HTTPException(410, "第三方登入已停用")
 
@@ -389,101 +393,118 @@ async def register(body: UserCreateInternal, request: Request, db: Session = Dep
     if not is_internal:
         _rate_limit(request, "register", 5)
 
-    invite = None
-    if not is_internal:
-        # 公開路徑：必須有有效邀請；角色固定 end_user
-        if not body.invite_token:
-            raise HTTPException(403, "需要有效的邀請連結才能註冊")
-        invite = db.query(InviteToken).filter(
-            InviteToken.token == body.invite_token,
-            InviteToken.status == "pending",
-            InviteToken.expires_at > datetime.utcnow(),
+    def create_account():
+        invite = None
+        if not is_internal:
+            # 公開路徑：必須有有效邀請；角色固定 end_user
+            if not body.invite_token:
+                raise HTTPException(403, "需要有效的邀請連結才能註冊")
+            invite = db.query(InviteToken).filter(
+                InviteToken.token == body.invite_token,
+                InviteToken.status == "pending",
+                InviteToken.expires_at > datetime.utcnow(),
+            ).first()
+            if not invite:
+                raise HTTPException(400, "邀請連結無效或已過期")
+            if invite.email and invite.email.strip().casefold() != (body.email or "").strip().casefold():
+                raise HTTPException(400, "此邀請連結限定特定 Email 使用")
+
+        # 子專案 4A：組織邀請 → 註冊後直接成為該組織成員（先驗證，避免建了帳號才失敗）
+        org_invite = None
+        if invite and invite.org_id:
+            from models import Organization, OrgJobRole
+            inv_org = db.get(Organization, invite.org_id)
+            inv_role = db.get(OrgJobRole, invite.job_role_id) if invite.job_role_id else None
+            if inv_org is None or inv_org.status != "active" or inv_role is None or inv_role.org_id != inv_org.id:
+                raise HTTPException(400, "邀請的組織或職務已不存在，請向邀請人索取新的連結")
+            org_invite = (inv_org, inv_role)
+
+        # 公開邀請路徑：角色依邀請指定（「reseller」需發邀請者為 platform admin）
+        invite_role = "end_user"
+        if invite and invite.intended_role == "reseller":
+            inviter = db.query(User).filter(User.id == invite.reseller_id).first()
+            if inviter and inviter.role == "symotus_admin":
+                invite_role = "reseller"
+
+        email = (body.email or "").strip().casefold()
+        existing = db.query(User).filter(
+            (User.username == body.username) | (func.lower(User.email) == email)
         ).first()
-        if not invite:
-            raise HTTPException(400, "邀請連結無效或已過期")
-        if invite.email and invite.email.strip().casefold() != (body.email or "").strip().casefold():
-            raise HTTPException(400, "此邀請連結限定特定 Email 使用")
+        if existing:
+            raise HTTPException(400, "帳號或 Email 已存在")
 
-    # 子專案 4A：組織邀請 → 註冊後直接成為該組織成員（先驗證，避免建了帳號才失敗）
-    org_invite = None
-    if invite and invite.org_id:
-        from models import Organization, OrgJobRole
-        inv_org = db.get(Organization, invite.org_id)
-        inv_role = db.get(OrgJobRole, invite.job_role_id) if invite.job_role_id else None
-        if inv_org is None or inv_org.status != "active" or inv_role is None or inv_role.org_id != inv_org.id:
-            raise HTTPException(400, "邀請的組織或職務已不存在，請向邀請人索取新的連結")
-        org_invite = (inv_org, inv_role)
+        hashed = hash_password(body.password)  # 先算好（耗時），再進入寫入
 
-    # 公開邀請路徑：角色依邀請指定（「reseller」需發邀請者為 platform admin）
-    invite_role = "end_user"
-    if invite and invite.intended_role == "reseller":
-        inviter = db.query(User).filter(User.id == invite.reseller_id).first()
-        if inviter and inviter.role == "symotus_admin":
-            invite_role = "reseller"
+        if invite:
+            # 單次使用邀請：在建帳號的同一個交易裡先以條件式更新「搶下」邀請；
+            # 併發時只有一個請求能把 pending 改成 accepted，其餘一律 400、不建帳號
+            now = datetime.utcnow()
+            claimed = db.query(InviteToken).filter(
+                InviteToken.id == invite.id,
+                InviteToken.status == "pending",
+                InviteToken.expires_at > now,
+            ).update({"status": "accepted", "accepted_at": now}, synchronize_session=False)
+            if claimed != 1:
+                db.rollback()
+                raise HTTPException(400, "邀請連結已被使用或已過期")
 
-    email = (body.email or "").strip().casefold()
-    existing = db.query(User).filter(
-        (User.username == body.username) | (func.lower(User.email) == email)
-    ).first()
-    if existing:
-        raise HTTPException(400, "帳號或 Email 已存在")
+        # email 統一存小寫，登入以大小寫不敏感比對
+        user = User(
+            username=body.username,
+            email=email,
+            full_name=body.full_name,
+            hashed_password=hashed,
+            role=body.role if is_internal else (TIER_LEGACY_ROLE[org_invite[0].tier] if org_invite else invite_role),
+            is_active=True,
+            reseller_id=None if org_invite else (invite.reseller_id if invite else None),
+        )
+        db.add(user)
+        db.flush()
+        if org_invite:
+            from permissions.org_roles import assign_member, InvariantError as RoleInvariantError
+            from routers.orgs import _sync_camera_binding
+            try:
+                assign_member(db, user, org_invite[0], org_invite[1])
+            except RoleInvariantError as e:
+                db.rollback()
+                raise HTTPException(400, str(e))
+            _sync_camera_binding(db, user, org_invite[0])
 
-    hashed = hash_password(body.password)  # 先算好（耗時），再進入寫入
+        # Task 5：register 不再繼承 invite.camera_email/camera_user_id——公開邀請/內部建帳路徑
+        # 建出的帳號 camera_email 一律 None（非 admin 不再綁 Camera Backend）。
+        ensure_org(db, user)
+        if invite:
+            inviter = db.query(User).filter(User.id == invite.reseller_id).first()
+            for cam_id in invite.camera_ids or []:
+                # 發邀請者可能在這段期間失去這台相機：略過那一台，不讓整個註冊失敗
+                if inviter is None or shareable_level(db, inviter, cam_id) is None:
+                    logger.warning("register: 邀請 %s 夾帶的相機 %s 已不能由發邀請者授權，略過", invite.id, cam_id)
+                    continue
+                try:
+                    with db.begin_nested():
+                        grant_to_user(db, cam_id, user, "photos_stream", by=inviter)
+                except InvariantError as e:
+                    logger.warning("register: 邀請 %s 夾帶的相機 %s 無法授權：%s", invite.id, cam_id, e)
+            # status／accepted_at 已由上面的條件式更新寫入；這裡同步記憶體中的物件並補 accepted_by
+            invite.status = "accepted"; invite.accepted_by = user.id
+        db.commit()  # 帳號、成員資格、相機授權、邀請狀態一次 commit
+        db.refresh(user)
+        return user, (user.id, user.email, user.role, user.camera_email)
 
-    if invite:
-        # 單次使用邀請：在建帳號的同一個交易裡先以條件式更新「搶下」邀請；
-        # 併發時只有一個請求能把 pending 改成 accepted，其餘一律 400、不建帳號
-        now = datetime.utcnow()
-        claimed = db.query(InviteToken).filter(
-            InviteToken.id == invite.id,
-            InviteToken.status == "pending",
-            InviteToken.expires_at > now,
-        ).update({"status": "accepted", "accepted_at": now}, synchronize_session=False)
-        if claimed != 1:
-            db.rollback()
-            raise HTTPException(400, "邀請連結已被使用或已過期")
+    user, who = await run_in_threadpool(create_account)
 
-    # email 統一存小寫，登入以大小寫不敏感比對
-    user = User(
-        username=body.username,
-        email=email,
-        full_name=body.full_name,
-        hashed_password=hashed,
-        role=body.role if is_internal else (TIER_LEGACY_ROLE[org_invite[0].tier] if org_invite else invite_role),
-        is_active=True,
-        reseller_id=None if org_invite else (invite.reseller_id if invite else None),
-    )
-    db.add(user)
-    db.flush()
-    if org_invite:
-        from permissions.org_roles import assign_member, InvariantError
-        from routers.orgs import _sync_camera_binding
-        try:
-            assign_member(db, user, org_invite[0], org_invite[1])
-        except InvariantError as e:
-            db.rollback()
-            raise HTTPException(400, str(e))
-        _sync_camera_binding(db, user, org_invite[0])
+    camera_tokens = await get_camera_token(*who)
 
-    # 邀請帶相機 → 建立 camera_access（與 OAuth _oauth_finish 行為一致；同時修掉 email 邀請註冊不掛相機的舊 bug）
-    # Task 5：register 不再繼承 invite.camera_email/camera_user_id——公開邀請/內部建帳路徑
-    # 建出的帳號 camera_email 一律 None（非 admin 不再綁 Camera Backend）。
-    if invite:
-        if invite.camera_ids:
-            for cam_id in invite.camera_ids:
-                db.add(CameraAccess(camera_id=cam_id, user_id=user.id, granted_by=invite.reseller_id,
-                                    invitation_id=0))  # 非邀請連結來源（哨兵，避免撤銷連結時 NULL fallback 誤刪）
-        # status／accepted_at 已由上面的條件式更新寫入；這裡同步記憶體中的物件並補 accepted_by
-        invite.status = "accepted"; invite.accepted_by = user.id
-    db.commit()  # 帳號、成員資格、camera_access、邀請狀態一次 commit
-    db.refresh(user)
+    def issue_tokens():
+        access_token = create_access_token(user, db)
+        refresh = create_refresh_token()
+        db.add(RefreshToken(user_id=user.id, token=refresh,
+            expires_at=datetime.utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)))
+        db.commit()
+        return access_token, refresh
 
-    camera_tokens = await get_camera_token(user.id, user.email, user.role, user.camera_email)
-    access_token = create_access_token(user, db)
-    refresh = create_refresh_token()
-    db.add(RefreshToken(user_id=user.id, token=refresh,
-        expires_at=datetime.utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)))
-    db.commit()
+    access_token, refresh = await run_in_threadpool(issue_tokens)
+
     return TokenResponse(
         access_token=access_token,
         refresh_token=refresh,

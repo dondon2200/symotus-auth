@@ -101,8 +101,10 @@ class LineBindSession(Base):
 
 
 class CameraAccess(Base):
-    """相機存取授權"""
-    """end_user 可以存取哪些相機（camera_id 對應現有後端的相機 ID）"""
+    """已退場的舊授權表（子專案 5，2026-12-27）。
+
+    權限只看 camera_ownership／camera_grants／guest_grants，開機通知看 camera_notify_prefs。
+    這張表只在切換時由 permissions.retire 讀最後一次，之後不再讀寫；確認不需要退版後再用 migration 刪掉。"""
     __tablename__ = "camera_access"
     # 0-c：同一 (相機, 用戶) 只應有一列，杜絕重複列導致「取消一列另一列仍通知」。
     # 註：僅對新建立的資料表生效；既有正式庫的重複列由執行期 update-all 邏輯容錯處理。
@@ -119,6 +121,20 @@ class CameraAccess(Base):
 
     user = relationship("User", foreign_keys=[user_id], back_populates="camera_accesses")
     granter = relationship("User", foreign_keys=[granted_by], back_populates="granted_accesses")
+
+
+class CameraNotifyPref(Base):
+    """開機 LINE 通知的個人開關。沒有列＝不收。
+
+    只記「想不想收」，不是授權：實際推播前仍要通過 permissions.engine 的 view。"""
+    __tablename__ = "camera_notify_prefs"
+    __table_args__ = (UniqueConstraint("user_id", "camera_id", name="uq_camera_notify_pref"),)
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    camera_id = Column(Integer, nullable=False, index=True)
+    enabled = Column(Boolean, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class InviteToken(Base):
@@ -644,7 +660,7 @@ class ResellerCustomer(Base):
 
 
 class PermissionDiff(Base):
-    """影子比對：新舊規則結果不同的紀錄。camera_id=0 代表組織層級動作。hits 是下限（節流期間的次數可能漏記）。"""
+    """已停用（子專案 5）：影子比對期間留下的新舊規則差異紀錄，不再寫入。camera_id=0 代表組織層級動作。hits 是下限（節流期間的次數可能漏記）。"""
     __tablename__ = "permission_diffs"
     __table_args__ = (UniqueConstraint("user_id", "camera_id", "action", "legacy_result", "new_result",
                                        name="uq_permission_diff_key"),)
@@ -663,7 +679,7 @@ class PermissionDiff(Base):
 
 
 class PermissionSetting(Base):
-    """組織制權限的設定（key/value）。目前只有 engine_mode。"""
+    """組織制權限的設定（key/value）：engine_mode（舊開關，只在切換檢查時讀）與 legacy_access_retired_at。"""
     __tablename__ = "permission_settings"
 
     key = Column(String, primary_key=True)

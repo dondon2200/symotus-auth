@@ -10,7 +10,8 @@ from fastapi.testclient import TestClient
 
 from database import SessionLocal, engine
 from models import GDriveJob, GoogleDriveCredential, TimelapsJob
-import routers.jobs as jobs_module
+from services import spark_jobs
+from routers import gdrive as gdrive_routes, video_share
 from routers.jobs import router as jobs_router
 
 
@@ -31,9 +32,11 @@ def jobs_client(jobs_db, monkeypatch):
     # 列表會順手向 Spark 對齊未結束的任務；這裡全部用終態，再把同步整個 no-op 掉。
     async def _no_sync(db, jobs):
         return None
-    monkeypatch.setattr(jobs_module, "_sync_jobs_with_spark", _no_sync)
+    monkeypatch.setattr(spark_jobs, "_sync_jobs_with_spark", _no_sync)
     a = FastAPI()
     a.include_router(jobs_router)
+    a.include_router(gdrive_routes.router)
+    a.include_router(video_share.router)
     with TestClient(a, base_url="https://testserver") as c:
         yield c
 

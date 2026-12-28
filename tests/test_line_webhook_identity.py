@@ -4,6 +4,8 @@ import pytest
 from models import User, UserLineAccount
 from routers.line_webhook import _resolve_user, _not_bound_reply_text
 import services.camera_notifier as camera_notifier
+from services.notify_prefs import set_pref
+from tests.perm_helpers import guest_camera
 
 
 def test_resolve_user_two_line_accounts_same_user(db):
@@ -49,12 +51,7 @@ async def test_notify_pushes_to_all_bound_line_accounts(db, monkeypatch):
     ])
     db.commit()
 
-    from models import CameraAccess
-    db.add(CameraAccess(
-        camera_id=1, user_id=u.id, granted_by=u.id, permission_level="full",
-        notify_on_online=True, invitation_id=0,
-    ))
-    db.commit()
+    guest_camera(db, 1, u); set_pref(db, u.id, 1, True); db.commit()
 
     pushed = []
 
@@ -75,7 +72,6 @@ async def test_notify_pushes_to_all_bound_line_accounts(db, monkeypatch):
 
 def test_notify_dedups_shared_line_across_users(db):
     """同一 LINE 綁兩個帳號、兩帳號都對同相機有通知權：只推一次（set 去重）。"""
-    from models import CameraAccess
     a = User(username="dd-a", email="dd-a@x.com", hashed_password="h", role="end_user")
     b = User(username="dd-b", email="dd-b@x.com", hashed_password="h", role="end_user")
     db.add_all([a, b]); db.flush()
@@ -84,8 +80,7 @@ def test_notify_dedups_shared_line_across_users(db):
         UserLineAccount(user_id=b.id, line_user_id="U-dup-notify", is_active=False),
     ])
     for u in (a, b):
-        db.add(CameraAccess(camera_id=7, user_id=u.id, granted_by=u.id,
-                            permission_level="full", notify_on_online=True, invitation_id=0))
+        guest_camera(db, 7, u); set_pref(db, u.id, 7, True)
     db.commit()
 
     line_ids = camera_notifier.get_notify_line_ids(7, db)

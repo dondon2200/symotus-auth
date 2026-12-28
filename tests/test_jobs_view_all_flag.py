@@ -8,13 +8,14 @@ routers/jobs.py 的讀路徑（列表／單筆／分享）用 _scope_for_read，
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from jose import jwt
+import jwt
 
 from config import settings
 from auth import create_access_token
 from database import SessionLocal, engine
 from models import GDriveJob, GoogleDriveCredential, TimelapsJob
-import routers.jobs as jobs_module
+from services import spark_jobs
+from routers import gdrive as gdrive_routes, video_share
 from routers.jobs import router as jobs_router
 from routers.admin import router as admin_router
 from routers.auth import router as auth_router
@@ -36,9 +37,11 @@ def jobs_db(db):
 def api(jobs_db, monkeypatch):
     async def _no_sync(db, jobs):
         return None
-    monkeypatch.setattr(jobs_module, "_sync_jobs_with_spark", _no_sync)
+    monkeypatch.setattr(spark_jobs, "_sync_jobs_with_spark", _no_sync)
     a = FastAPI()
     a.include_router(jobs_router)
+    a.include_router(gdrive_routes.router)
+    a.include_router(video_share.router)
     a.include_router(admin_router)
     a.include_router(auth_router)
     with TestClient(a, base_url="https://testserver") as c:

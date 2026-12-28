@@ -3,8 +3,6 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-import permissions.settings as ps
-import permissions.sync
 from auth import create_access_token
 from database import get_db
 from models import CameraGrant, CameraOwnership, Organization, OrgJobRole, ResellerCustomer, User
@@ -18,9 +16,7 @@ from tests.perm_helpers import add_org_member, make_factory
 @pytest.fixture()
 def env(monkeypatch):
     factory = make_factory()
-    monkeypatch.setattr(ps, "session_factory", factory)
-    monkeypatch.setattr(permissions.sync, "sync_session_factory", factory)
-    ps.invalidate(); invalidate_role_actions_cache(); org_roles.invalidate_cache()
+    invalidate_role_actions_cache(); org_roles.invalidate_cache()
     s = factory()
     seed_job_role_permissions(s)
     plat = create_org(s, "Symotus", "admin")
@@ -38,7 +34,7 @@ def env(monkeypatch):
     with TestClient(app) as c:
         yield dict(s=s, c=c, hdr=hdr, plat=plat, rs=rs, eu=eu, other=other,
                    admin=admin, rmgr=rmgr, emgr=emgr)
-    s.close(); ps.invalidate()
+    s.close()
 
 
 def _ids(resp):
@@ -447,22 +443,6 @@ def test_customer_link_platform_only_and_blocked_by_active_grants(env):
     assert r.status_code == 400 and "撤銷" in r.json()["detail"]
 
 
-def test_removed_customer_not_restored_by_sync(env):
-    """舊表有 reseller→end_user 的 camera_access：API 撤銷授權並移除客戶關係後，同步不能把客戶關係補回來。"""
-    from permissions.sync import reconcile
-    from tests.perm_helpers import add_access
-    s, c, h, rs, eu = env["s"], env["c"], env["hdr"], env["rs"], env["eu"]
-    add_access(s, 95, env["rmgr"], env["rmgr"].id, "full")      # 二房東自我配對 95
-    add_access(s, 95, env["emgr"], env["rmgr"].id, "full")      # 二房東授權 95 給客戶
-    reconcile(s)
-    g = s.query(CameraGrant).filter_by(camera_id=95, org_id=eu.id, revoked_at=None).one()
-    assert g.source == "sync"
-    assert c.delete(f"/orgs/{eu.id}/grants/{g.id}", headers=h(env["rmgr"])).status_code == 200
-    assert c.delete(f"/orgs/{rs.id}/customers/{eu.id}", headers=h(env["admin"])).status_code == 200
-    reconcile(s)
-    assert s.query(ResellerCustomer).filter_by(reseller_org_id=rs.id, end_user_org_id=eu.id).first() is None
-
-
 @pytest.mark.parametrize("new_owner", ["other_reseller", "platform"])
 def test_ownership_change_revokes_old_reseller_grants(env, new_owner):
     """換負責二房東（或收回平台直營）時，舊二房東發出的授權一律撤銷，客戶不再看得到。"""
@@ -557,9 +537,9 @@ def _eu_member(env, org, username, role_name="唯讀", who="admin"):
     return env["s"].query(User).filter_by(username=username).one()
 
 
-def test_transfer_clears_reseller_id_and_sync_adds_no_customer(env):
-    """I2a：客戶組織之間移動 end_user，舊 reseller_id 要清掉，同步不能替 (舊二房東, 新組織) 補客戶關係。"""
-    from permissions.sync import reconcile
+def test_transfer_clears_reseller_id_and_adds_no_customer(env):
+    """客戶組織之間移動 end_user，舊 reseller_id 要清掉，ensure_org 才不會替（舊二房東, 新組織）補客戶關係。"""
+    from permissions.writes import ensure_org
     s, c, h, rs, eu, other = env["s"], env["c"], env["hdr"], env["rs"], env["eu"], env["other"]
     u = _eu_member(env, eu, "eumover")
     u.reseller_id = env["rmgr"].id; s.commit()
@@ -568,39 +548,8 @@ def test_transfer_clears_reseller_id_and_sync_adds_no_customer(env):
     assert r.status_code == 200, r.text
     s.expire_all()
     assert s.get(User, u.id).reseller_id is None
-    reconcile(s)
+    ensure_org(s, s.get(User, u.id))
     assert s.query(ResellerCustomer).filter_by(reseller_org_id=rs.id, end_user_org_id=other.id).first() is None
-
-
-@pytest.mark.parametrize("side", ["grantee", "granter"])
-def test_transfer_refused_when_account_has_direct_camera_access(env, side):
-    """I2b：帳號還有非連結的 camera_access（被授權或授權別人），搬移會讓同步把授權／歸屬一起帶走 → 400。"""
-    from tests.perm_helpers import add_access
-    s, c, h, rs, eu = env["s"], env["c"], env["hdr"], env["rs"], env["eu"]
-    u = _eu_member(env, rs, "accmover", "管理員", who="rmgr")
-    if side == "grantee":
-        add_access(s, 60, u, env["rmgr"].id, "full")
-    else:
-        add_access(s, 61, env["emgr"], u.id, "full")
-    r = c.post(f"/orgs/{eu.id}/members/{u.id}/transfer", json={"job_role_id": _role_id(env, eu, "唯讀")},
-               headers=h(env["admin"]))
-    assert r.status_code == 400 and "分享" in r.json()["detail"]
-    s.expire_all()
-    assert s.get(User, u.id).org_id == rs.id
-
-
-def test_transfer_allowed_with_only_link_camera_access(env):
-    """I2b：只有邀請連結來源的 camera_access 不擋（同步把它當訪客，不跟組織走）。"""
-    from models import CameraInvitation
-    from tests.perm_helpers import add_access
-    s, c, h, rs, eu = env["s"], env["c"], env["hdr"], env["rs"], env["eu"]
-    u = _eu_member(env, rs, "linkmover", "管理員", who="rmgr")
-    inv = CameraInvitation(camera_id=62, inviter_id=env["rmgr"].id, token="lnk62", permission_level="stream_only")
-    s.add(inv); s.commit()
-    add_access(s, 62, u, env["rmgr"].id, "stream_only", invitation_id=inv.id)
-    r = c.post(f"/orgs/{eu.id}/members/{u.id}/transfer", json={"job_role_id": _role_id(env, eu, "唯讀")},
-               headers=h(env["admin"]))
-    assert r.status_code == 200, r.text
 
 
 def test_transfer_revokes_refresh_tokens_only_when_tier_changes(env):
@@ -700,24 +649,24 @@ def test_cannot_manage_stronger_member(env):
 
 
 def test_job_roles_list_has_assignable_flag(env):
-    """職務清單每筆帶 assignable（暫時防護 4A I1，前端下拉用）。"""
+    """職務清單每筆帶 assignable（前端下拉用）；只有平台組織的受限職務不可指派。"""
     c, h, rs = env["c"], env["hdr"], env["rs"]
     body = c.get(f"/orgs/{rs.id}/job-roles", headers=h(env["admin"])).json()
     flags = {r["template_key"]: r["assignable"] for r in body["roles"]}
-    assert flags == {"reseller.manager": True, "reseller.sales": False, "reseller.installer": False}
+    assert flags == {"reseller.manager": True, "reseller.sales": True, "reseller.installer": True}
+    body = c.get(f"/orgs/{env['plat'].id}/job-roles", headers=h(env["admin"])).json()
+    flags = {r["template_key"]: r["assignable"] for r in body["roles"]}
+    assert flags["admin.sysadmin"] is True and flags["admin.sales"] is False
 
 
 # ───────────── 子專案 4B-2：訪客清單與撤銷 ─────────────
 
 def _guest(env, camera_id, username, *, with_org=False, invitation_id=9):
-    from models import CameraAccess
     from permissions.writes import grant_guest
     s = env["s"]
     u = User(username=username, email=f"{username}@x.com", hashed_password="x", role="end_user",
              is_active=True, org_id=env["eu"].id if with_org else None)
     s.add(u); s.flush()
-    s.add(CameraAccess(camera_id=camera_id, user_id=u.id, granted_by=env["admin"].id,
-                       permission_level="photos_stream", invitation_id=invitation_id))
     grant_guest(s, camera_id, u.id, "photos_stream", invitation_id)
     s.commit()
     return u
@@ -733,26 +682,26 @@ def test_list_camera_guests(env):
     assert c.get("/camera-overview/87/guests", headers=h(env["rmgr"])).status_code == 403
 
 
-def test_revoke_camera_guest_removes_link_rows_and_survives_sync(env):
-    from models import CameraAccess, GuestGrant
-    from permissions.sync import reconcile
+def test_revoke_camera_guest(env):
+    from permissions.engine import can
     s, c, h = env["s"], env["c"], env["hdr"]
     g = _guest(env, 87, "guest2")
+    assert can(s, g, "view", 87).allowed
     r = c.delete(f"/camera-overview/87/guests/{g.id}", headers=h(env["admin"]))
-    assert r.status_code == 200 and r.json() == {"ok": True, "removed_access_rows": 1}
-    assert s.query(CameraAccess).filter_by(camera_id=87, user_id=g.id).count() == 0
-    reconcile(s); s.commit()
-    assert s.query(GuestGrant).filter(GuestGrant.camera_id == 87, GuestGrant.user_id == g.id,
-                                      GuestGrant.revoked_at.is_(None)).count() == 0
+    assert r.status_code == 200 and r.json() == {"ok": True}
+    assert not can(s, g, "view", 87).allowed
 
 
-def test_revoke_camera_guest_orgless_direct_row(env):
-    from models import CameraAccess
+def test_revoke_camera_guest_keeps_org_grant(env):
+    """撤銷訪客只收回連結給他的權限；他的組織另外拿到的授權不受影響。"""
+    from permissions.engine import can
+    from permissions.writes import grant_camera
     s, c, h = env["s"], env["c"], env["hdr"]
-    g = _guest(env, 88, "guest3", invitation_id=None)  # 沒有組織的帳號＋直接分享列，也是訪客
-    r = c.delete(f"/camera-overview/88/guests/{g.id}", headers=h(env["admin"]))
-    assert r.status_code == 200 and r.json()["removed_access_rows"] == 1
-    assert s.query(CameraAccess).filter_by(camera_id=88, user_id=g.id).count() == 0
+    g = _guest(env, 87, "guest6", with_org=True)
+    g.role = "end_user"; g.job_role_id = env["emgr"].job_role_id
+    grant_camera(s, 87, env["eu"].id, env["plat"].id, "stream_only"); s.commit()
+    assert c.delete(f"/camera-overview/87/guests/{g.id}", headers=h(env["admin"])).status_code == 200
+    assert can(s, g, "view", 87).allowed and not can(s, g, "download", 87).allowed
 
 
 def test_revoke_camera_guest_404_and_403(env):
@@ -764,39 +713,14 @@ def test_revoke_camera_guest_404_and_403(env):
 
 def test_revoke_camera_guest_requires_grant_action(env):
     """平台成員但職務沒有 grant（維運）：可以看訪客清單，不能撤銷。"""
-    from models import CameraAccess
+    from permissions.writes import active_guest_grant
     s, c, h = env["s"], env["c"], env["hdr"]
     maint = add_org_member(s, 9, env["plat"], "admin.maintenance")
     g = _guest(env, 87, "guest5")
     assert c.get("/camera-overview/87/guests", headers=h(maint)).status_code == 200
     r = c.delete(f"/camera-overview/87/guests/{g.id}", headers=h(maint))
     assert r.status_code == 403
-    assert s.query(CameraAccess).filter_by(camera_id=87, user_id=g.id).count() == 1
-
-
-def test_revoke_camera_guest_with_org_keeps_direct_rows(env):
-    from models import CameraAccess
-    s, c, h = env["s"], env["c"], env["hdr"]
-    g = _guest(env, 87, "guest5", with_org=True)
-    a = s.query(CameraAccess).filter_by(camera_id=87, user_id=g.id).one()
-    a.invitation_id = 0  # 直接分享列（屬組織授權），不是訪客來源；訪客授權另外存在
-    s.commit()
-    r = c.delete(f"/camera-overview/87/guests/{g.id}", headers=h(env["admin"]))
-    assert r.status_code == 200 and r.json()["removed_access_rows"] == 0
-    assert s.query(CameraAccess).filter_by(camera_id=87, user_id=g.id).count() == 1
-
-
-@pytest.mark.parametrize("with_org", [False, True])
-def test_revoke_camera_guest_keeps_self_grant_rows(env, with_org):
-    from models import CameraAccess
-    s, c, h = env["s"], env["c"], env["hdr"]
-    g = _guest(env, 87, f"guest6{with_org}", with_org=with_org)
-    a = s.query(CameraAccess).filter_by(camera_id=87, user_id=g.id).one()
-    a.granted_by = g.id  # 自我授權列：同步不當訪客來源，撤銷時不能刪
-    s.commit()
-    r = c.delete(f"/camera-overview/87/guests/{g.id}", headers=h(env["admin"]))
-    assert r.status_code == 200 and r.json()["removed_access_rows"] == 0
-    assert s.query(CameraAccess).filter_by(camera_id=87, user_id=g.id).count() == 1
+    assert active_guest_grant(s, 87, g.id) is not None
 
 
 def test_revoke_camera_guest_writes_audit_and_own_403_message(env):

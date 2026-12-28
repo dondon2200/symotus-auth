@@ -25,7 +25,8 @@ import httpx
 
 from database import SessionLocal
 from models import GDriveJob, GoogleDriveCredential
-from routers.jobs import GDRIVE_FILES_URL, _refresh_access_token
+from services.gdrive_pipeline import GDRIVE_FILES_URL
+from services.google_oauth import _refresh_access_token
 
 # 舊版前端 selectionLabel 的格式：「N 個資料夾」、「N 張照片」或兩者以「、」相接
 COUNT_LABEL = re.compile(r"^(\d+ 個資料夾)?(、)?(\d+ 張照片)?$")

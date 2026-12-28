@@ -3,36 +3,23 @@ import asyncio
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
 
-from models import (RolePolicy, 
-    Base, User, CameraInvitation, CameraAccess, AuditLog, FeaturePolicy, RefreshToken,
-)
-from policies import invalidate_cache
+from models import AuditLog, CameraInvitation, GuestGrant, RefreshToken, User
+from permissions.writes import active_guest_grant
+from tests.perm_helpers import add_user, make_factory, own_camera
 
 
 @pytest.fixture()
 def db():
-    engine = create_engine("sqlite://")
-    Base.metadata.create_all(engine, tables=[
-        User.__table__, CameraInvitation.__table__, CameraAccess.__table__,
-        AuditLog.__table__, FeaturePolicy.__table__, RolePolicy.__table__, RefreshToken.__table__,
-    ])
-    invalidate_cache()   # 政策表為空 → level_allows 走 FEATURE_DEFAULTS fallback
-    s = sessionmaker(bind=engine)()
+    s = make_factory()()
     yield s
     s.close()
-    invalidate_cache()
 
 
 @pytest.fixture()
 def reseller(db):
-    u = User(id=1, username="rs", email="rs@x.com", role="reseller")
-    db.add(u); db.commit()
-    db.add(CameraAccess(camera_id=7, user_id=u.id, granted_by=u.id, permission_level="full",
-                        invitation_id=0))  # 子專案 1：發連結者須持有此相機（自我授權列）
-    db.commit()
+    u = add_user(db, 1, "reseller", username="rs", email="rs@x.com")
+    own_camera(db, 7, u)            # 發連結的人要負責這台相機
     return u
 
 
@@ -189,14 +176,13 @@ def test_accept_rejects_wrong_email(db, reseller, guest):
 def test_accept_allows_matching_email_case_insensitive(db, reseller, guest):
     out = _create(db, reseller, "full", invitee_email="bob@example.com")
     accept_invitation(out["token"], db=db, current_user=guest)
-    acc = db.query(CameraAccess).filter_by(user_id=guest.id, camera_id=7).first()
-    assert acc is not None and acc.permission_level == "full"
+    assert active_guest_grant(db, 7, guest.id).level == "photos_stream"   # 連結給的最高到縮時與下載
 
 
 def test_accept_unrestricted_link_unaffected(db, reseller, guest):
     out = _create(db, reseller, "photos_stream")
     accept_invitation(out["token"], db=db, current_user=guest)
-    assert db.query(CameraAccess).filter_by(user_id=guest.id).count() == 1
+    assert db.query(GuestGrant).filter_by(user_id=guest.id).count() == 1
 
 
 from routers.invitations import preview_invitation, _mask_email
@@ -275,9 +261,9 @@ def test_signup_creates_user_and_grant(db, reseller):
     assert user.camera_email is None
     assert user.created_by == reseller.id
     assert user.reseller_id == reseller.id          # 分享者是 reseller → 掛其名下
-    acc = db.query(CameraAccess).filter_by(user_id=user.id, camera_id=7).first()
-    assert acc.permission_level == "full"
-    assert acc.granted_by == reseller.id
+    assert user.org_id is not None
+    acc = active_guest_grant(db, 7, user.id)
+    assert acc.level == "photos_stream"             # 連結給的最高到縮時與下載
     inv = db.query(CameraInvitation).filter_by(token=out["token"]).first()
     assert acc.invitation_id == inv.id
     assert inv.signup_count == 1 and inv.invitee_id == user.id and inv.status == "accepted"

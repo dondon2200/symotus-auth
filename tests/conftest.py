@@ -24,9 +24,11 @@ from models import (
     User, RefreshToken, AuditLog, CameraAccess,
     BillingPlanV2, BillingSubscriptionV2, BillingBill, BillingPaymentReport,
     BillingPaymentReportBill, BillingPaymentReceipt, BillingSetting,
-    TimelapsJob, UserLineAccount, LineBindCode, LineBindSession, RolePolicy, Organization, OrgJobRole,
+    TimelapsJob, UserLineAccount, LineBindCode, LineBindSession, Organization, OrgJobRole, OrgJobRoleAction, JobRolePermission,
+    CameraOwnership, CameraGrant, GuestGrant, ResellerCustomer, CameraNotifyPref,
 )
 from auth import hash_password, create_access_token
+from permissions.writes import ensure_org
 from routers.auth import router as auth_router
 from routers.line_bind import router as line_bind_router
 
@@ -36,7 +38,9 @@ _TABLES = [
     BillingPaymentReport.__table__, BillingPaymentReportBill.__table__, BillingPaymentReceipt.__table__,
     BillingSetting.__table__,
     TimelapsJob.__table__, UserLineAccount.__table__, LineBindCode.__table__, LineBindSession.__table__,
-    RolePolicy.__table__, Organization.__table__, OrgJobRole.__table__,
+    Organization.__table__, OrgJobRole.__table__, OrgJobRoleAction.__table__, JobRolePermission.__table__,
+    CameraOwnership.__table__, CameraGrant.__table__, GuestGrant.__table__, ResellerCustomer.__table__,
+    CameraNotifyPref.__table__,
 ]
 
 
@@ -91,6 +95,8 @@ def make_user(db):
             is_active=True,
         )
         db.add(user)
+        db.flush()
+        ensure_org(db, user)   # 正式的建帳路徑都會做這一步
         db.commit()
         db.refresh(user)
         return user

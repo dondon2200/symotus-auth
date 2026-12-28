@@ -11,7 +11,9 @@ import time
 import pytest
 
 from models import GDriveJob, GoogleDriveCredential
-from routers import jobs as jobs_module
+from services import gdrive_pipeline
+from services import google_oauth
+from services import spark_jobs
 from config import settings
 
 # 沿用 test_gdrive_oauth 的建表／client fixture（同一組表，避免重複定義）
@@ -47,7 +49,7 @@ def test_reaper_marks_owned_stages_interrupted(gdrive_db, make_user, status):
     user = make_user(f"reap-{status}", f"reap-{status}@example.com", password="pw")
     job = _mk_job(gdrive_db, user, status, PARAMS)
 
-    assert jobs_module.reap_orphaned_gdrive_jobs() >= 1
+    assert gdrive_pipeline.reap_orphaned_gdrive_jobs() >= 1
 
     gdrive_db.expire_all()
     row = gdrive_db.query(GDriveJob).get(job.id)
@@ -63,7 +65,7 @@ def test_reaper_leaves_spark_and_terminal_jobs_alone(gdrive_db, make_user, statu
     user = make_user(f"keep-{status}", f"keep-{status}@example.com", password="pw")
     job = _mk_job(gdrive_db, user, status, PARAMS, spark_job_id="spark-1")
 
-    jobs_module.reap_orphaned_gdrive_jobs()
+    gdrive_pipeline.reap_orphaned_gdrive_jobs()
 
     gdrive_db.expire_all()
     assert gdrive_db.query(GDriveJob).get(job.id).status == status
@@ -79,7 +81,7 @@ def _google_ok(monkeypatch):
     async def fake_refresh(refresh_token):
         return {"access_token": "at-new", "expires_in": 3600}
 
-    monkeypatch.setattr(jobs_module, "_refresh_access_token", fake_refresh)
+    monkeypatch.setattr(google_oauth, "_refresh_access_token", fake_refresh)
 
 
 def test_resume_relaunches_with_persisted_params(gdrive_client, gdrive_db, make_user,
@@ -94,7 +96,7 @@ def test_resume_relaunches_with_persisted_params(gdrive_client, gdrive_db, make_
         started["job_id"] = a[0] if a else kw.get("job_id")
         started["kwargs"] = kw
 
-    monkeypatch.setattr(jobs_module, "_run_gdrive_nas_pipeline", fake_pipeline)
+    monkeypatch.setattr(gdrive_pipeline, "_run_gdrive_nas_pipeline", fake_pipeline)
 
     r = gdrive_client.post(f"/jobs/gdrive/{job.id}/resume", headers=auth_headers(user))
     assert r.status_code == 200, r.text
@@ -161,7 +163,7 @@ def test_existing_sizes_skips_empty_and_dotfiles(tmp_path):
     (tmp_path / "000002_b.jpg").write_bytes(b"")
     (tmp_path / ".sampled").write_bytes(b"")
 
-    sizes = jobs_module._existing_sizes(str(tmp_path))
+    sizes = gdrive_pipeline._existing_sizes(str(tmp_path))
 
     assert sizes["000001_a.jpg"] == 3
     assert sizes["000002_b.jpg"] == 0     # 呼叫端以 <=0 判定為「要重下」
@@ -170,7 +172,7 @@ def test_existing_sizes_skips_empty_and_dotfiles(tmp_path):
 
 def test_existing_sizes_on_missing_dir_is_empty(tmp_path):
     """第一次執行時目錄還不存在，不能炸掉。"""
-    assert jobs_module._existing_sizes(str(tmp_path / "nope")) == {}
+    assert gdrive_pipeline._existing_sizes(str(tmp_path / "nope")) == {}
 
 
 # ── P1：縮圖下載 ─────────────────────────────────────────────────────────────
@@ -184,25 +186,25 @@ def _jpeg(width: int, height: int = 100) -> bytes:
 
 def test_thumbnail_size_follows_output_resolution():
     """縮圖尺寸必須 >= 輸出尺寸，否則等於拿上採樣的圖生成影片。"""
-    assert jobs_module._thumbnail_size_for("1920x1080") == 2560
-    assert jobs_module._thumbnail_size_for("3840x2160") == 4096
+    assert gdrive_pipeline._thumbnail_size_for("1920x1080") == 2560
+    assert gdrive_pipeline._thumbnail_size_for("3840x2160") == 4096
     # 未知解析度不猜，退回原檔
-    assert jobs_module._thumbnail_size_for("1280x720") is None
-    assert jobs_module._thumbnail_size_for(None) is None
-    assert jobs_module._thumbnail_size_for("weird") is None
+    assert gdrive_pipeline._thumbnail_size_for("1280x720") is None
+    assert gdrive_pipeline._thumbnail_size_for(None) is None
+    assert gdrive_pipeline._thumbnail_size_for("weird") is None
 
 
 def test_rewrite_thumbnail_url_replaces_size_suffix():
     base = "https://lh3.googleusercontent.com/drive-storage/AbC-xyz"
-    assert jobs_module._rewrite_thumbnail_url(base + "=s220", 2560) == base + "=s2560"
-    assert jobs_module._rewrite_thumbnail_url(base + "=w200-h150-p", 4096) == base + "=s4096"
+    assert gdrive_pipeline._rewrite_thumbnail_url(base + "=s220", 2560) == base + "=s2560"
+    assert gdrive_pipeline._rewrite_thumbnail_url(base + "=w200-h150-p", 4096) == base + "=s4096"
     # 沒有 = 後綴時要補上，不能原樣送出（那會拿到 220px 的縮圖）
-    assert jobs_module._rewrite_thumbnail_url(base, 2560) == base + "=s2560"
+    assert gdrive_pipeline._rewrite_thumbnail_url(base, 2560) == base + "=s2560"
 
 
 def test_jpeg_width_reads_sof():
-    assert jobs_module._jpeg_width(_jpeg(2560)) == 2560
-    assert jobs_module._jpeg_width(b"not a jpeg") is None
+    assert gdrive_pipeline._jpeg_width(_jpeg(2560)) == 2560
+    assert gdrive_pipeline._jpeg_width(b"not a jpeg") is None
 
 
 class _FakeResp:
@@ -227,7 +229,7 @@ def test_thumbnail_download_uses_signed_url_without_auth():
     session = _FakeSession(lambda url, kw: _FakeResp(200, _jpeg(2560)))
     item = {"id": "f1", "thumbnailLink": "https://lh3.example/x=s220"}
 
-    data = asyncio.run(jobs_module._download_thumbnail(session, None, item, 2560, 1920))
+    data = asyncio.run(gdrive_pipeline._download_thumbnail(session, None, item, 2560, 1920))
 
     assert data is not None
     url, had_auth = session.calls[0]
@@ -240,7 +242,7 @@ def test_thumbnail_too_small_falls_back_to_original():
     session = _FakeSession(lambda url, kw: _FakeResp(200, _jpeg(800)))
     item = {"id": "f1", "thumbnailLink": "https://lh3.example/x=s220"}
 
-    assert asyncio.run(jobs_module._download_thumbnail(session, None, item, 2560, 1920)) is None
+    assert asyncio.run(gdrive_pipeline._download_thumbnail(session, None, item, 2560, 1920)) is None
 
 
 def test_expired_link_is_refreshed_once(monkeypatch):
@@ -256,11 +258,11 @@ def test_expired_link_is_refreshed_once(monkeypatch):
     async def fake_fresh(session, token_mgr, file_id):
         return "https://lh3.example/new=s220"
 
-    monkeypatch.setattr(jobs_module, "_fresh_thumbnail_link", fake_fresh)
+    monkeypatch.setattr(gdrive_pipeline, "_fresh_thumbnail_link", fake_fresh)
     session = _FakeSession(handler)
     item = {"id": "f1", "thumbnailLink": "https://lh3.example/old=s220"}
 
-    data = asyncio.run(jobs_module._download_thumbnail(session, None, item, 2560, 1920))
+    data = asyncio.run(gdrive_pipeline._download_thumbnail(session, None, item, 2560, 1920))
 
     assert data is not None
     assert state["n"] == 2                       # 舊的失敗、新的成功
@@ -272,20 +274,20 @@ def test_error_page_is_not_mistaken_for_image(monkeypatch):
     async def fake_fresh(session, token_mgr, file_id):
         return None
 
-    monkeypatch.setattr(jobs_module, "_fresh_thumbnail_link", fake_fresh)
+    monkeypatch.setattr(gdrive_pipeline, "_fresh_thumbnail_link", fake_fresh)
     session = _FakeSession(lambda url, kw: _FakeResp(200, b"<html>nope</html>"))
     item = {"id": "f1", "thumbnailLink": "https://lh3.example/x=s220"}
 
-    assert asyncio.run(jobs_module._download_thumbnail(session, None, item, 2560, 1920)) is None
+    assert asyncio.run(gdrive_pipeline._download_thumbnail(session, None, item, 2560, 1920)) is None
 
 
 def test_pipeline_handles_unparsable_resolution(tmp_path, monkeypatch):
     """resolution 不是 WxH 時不能炸掉——之前 re.match(...).group() 會 AttributeError。"""
     for bad in (None, "", "weird", "4K"):
-        m = jobs_module.re.match(r"\s*(\d+)", bad or "")
+        m = gdrive_pipeline.re.match(r"\s*(\d+)", bad or "")
         out_width = int(m.group(1)) if m else 0
         assert isinstance(out_width, int)
-        assert jobs_module._thumbnail_size_for(bad) is None
+        assert gdrive_pipeline._thumbnail_size_for(bad) is None
 
 
 # ── 記憶體回歸：下載不得超前寫檔 ─────────────────────────────────────────────
@@ -309,14 +311,14 @@ def test_download_does_not_outrun_writes(monkeypatch):
         time.sleep(0.005)                    # 寫檔很慢（NFS）
         inflight["now"] -= 1
 
-    monkeypatch.setattr(jobs_module, "_download_thumbnail", fake_thumb)
-    monkeypatch.setattr(jobs_module, "_write_file", slow_write)
+    monkeypatch.setattr(gdrive_pipeline, "_download_thumbnail", fake_thumb)
+    monkeypatch.setattr(gdrive_pipeline, "_write_file", slow_write)
 
     async def run():
         sem = asyncio.Semaphore(CONC)
         stats = {}
         await asyncio.gather(*[
-            jobs_module._fetch_and_store(None, None, sem, {"id": f"f{i}"},
+            gdrive_pipeline._fetch_and_store(None, None, sem, {"id": f"f{i}"},
                                          f"/tmp/{i}", 2560, 1920, stats)
             for i in range(TOTAL)
         ])
@@ -331,7 +333,7 @@ def test_download_does_not_outrun_writes(monkeypatch):
 
 def test_progress_commit_interval_is_not_tiny():
     """commit 是同步的（持鎖時不能 await），間隔太小會頻繁阻塞 event loop。"""
-    assert jobs_module.PROGRESS_COMMIT_EVERY >= 100
+    assert gdrive_pipeline.PROGRESS_COMMIT_EVERY >= 100
 
 
 # ── Spark 張數上限安全網 ─────────────────────────────────────────────────────
@@ -344,17 +346,17 @@ def _mk_photos(d, n, day="20260101"):
 def test_sample_caps_at_target(tmp_path):
     """抽樣後張數不得超過目標——這是不會再撞 Spark 422 的保證。"""
     _mk_photos(tmp_path, 300)
-    jobs_module._sample_by_day(str(tmp_path), 100)
+    gdrive_pipeline._sample_by_day(str(tmp_path), 100)
     assert len(list(tmp_path.iterdir())) <= 100
 
 
 def test_sample_is_noop_when_already_under_target(tmp_path):
     """已經不多於目標時不能再刪——續傳會重複呼叫，時長不可越續越短。"""
     _mk_photos(tmp_path, 50)
-    jobs_module._sample_by_day(str(tmp_path), 100)
+    gdrive_pipeline._sample_by_day(str(tmp_path), 100)
     assert len(list(tmp_path.iterdir())) == 50
     # 再跑一次仍不變
-    jobs_module._sample_by_day(str(tmp_path), 100)
+    gdrive_pipeline._sample_by_day(str(tmp_path), 100)
     assert len(list(tmp_path.iterdir())) == 50
 
 
@@ -363,7 +365,7 @@ def test_sample_spreads_across_days(tmp_path):
     for day in ("20260101", "20260102", "20260103"):
         for i in range(100):
             (tmp_path / f"{day}_{i:04d}.jpg").write_bytes(b"x")
-    jobs_module._sample_by_day(str(tmp_path), 30)
+    gdrive_pipeline._sample_by_day(str(tmp_path), 30)
     remaining = [p.name for p in tmp_path.iterdir()]
     for day in ("20260101", "20260102", "20260103"):
         assert any(n.startswith(day) for n in remaining), f"{day} 整天被抽光"
@@ -371,7 +373,7 @@ def test_sample_spreads_across_days(tmp_path):
 
 def test_spark_max_images_default():
     """安全網的上限要與 Spark 實際限制一致（422: max is 50000）。"""
-    assert jobs_module.SPARK_MAX_IMAGES == 50000
+    assert gdrive_pipeline.SPARK_MAX_IMAGES == 50000
 
 
 def test_concurrency_memory_budget_fits_container_limit():
@@ -380,7 +382,7 @@ def test_concurrency_memory_budget_fits_container_limit():
     容器 mem_limit 是 2 GiB，這裡確保並發數不會被調到讓緩衝吃掉整個額度。
     """
     per_image_mib = 2          # 實測縮圖 ~1 MB，抓 2 倍餘裕
-    budget_mib = jobs_module.DOWNLOAD_CONCURRENCY * per_image_mib
+    budget_mib = gdrive_pipeline.DOWNLOAD_CONCURRENCY * per_image_mib
     assert budget_mib <= 512, f"在途緩衝上限 {budget_mib} MiB 過大（容器上限 2 GiB）"
 
 
@@ -419,7 +421,7 @@ def test_processing_stage_is_localised_and_keeps_spark_detail(
     """
     user = make_user("stage1", "stage1@example.com", password="pw")
     job = _mk_job(gdrive_db, user, "processing", PARAMS, spark_job_id="spark-x")
-    monkeypatch.setattr(jobs_module.httpx, "AsyncClient", _FakeSparkClient)
+    monkeypatch.setattr(spark_jobs.httpx, "AsyncClient", _FakeSparkClient)
 
     d = gdrive_client.get(f"/jobs/gdrive/{job.id}", headers=auth_headers(user)).json()
 
@@ -439,10 +441,10 @@ def test_video_url_never_contains_spark_api_key(
     回歸自 job 41：原本回傳 `{SPARK_API_URL}/jobs/{id}/download?api_key={KEY}`，
     等於把 Spark 的完整 API 權限交給任何拿到連結的人（分享、瀏覽器紀錄、Referer）。
     """
-    monkeypatch.setattr(jobs_module, "SPARK_API_KEY", "super-secret-key")
+    monkeypatch.setattr(spark_jobs, "SPARK_API_KEY", "super-secret-key")
     user = make_user("vid1", "vid1@example.com", password="pw")
     job = _mk_job(gdrive_db, user, "processing", PARAMS, spark_job_id="spark-v")
-    monkeypatch.setattr(jobs_module.httpx, "AsyncClient", _FakeSparkClient)
+    monkeypatch.setattr(spark_jobs.httpx, "AsyncClient", _FakeSparkClient)
     monkeypatch.setattr(_FakeSparkClient, "payload", {"status": "completed", "percent_complete": 100})
 
     detail = gdrive_client.get(f"/jobs/gdrive/{job.id}", headers=auth_headers(user)).json()
@@ -458,7 +460,7 @@ def test_video_url_never_contains_spark_api_key(
 def test_video_url_not_leaked_from_stored_column(
         gdrive_client, gdrive_db, make_user, auth_headers, monkeypatch):
     """舊資料的 video_url 欄位裡存著帶 key 的連結，不能再被吐出來。"""
-    monkeypatch.setattr(jobs_module, "SPARK_API_KEY", "super-secret-key")
+    monkeypatch.setattr(spark_jobs, "SPARK_API_KEY", "super-secret-key")
     user = make_user("vid2", "vid2@example.com", password="pw")
     job = _mk_job(gdrive_db, user, "completed", PARAMS, spark_job_id="spark-old",
                   video_url="https://spark.example/jobs/x/download?api_key=super-secret-key")
@@ -510,7 +512,7 @@ def _capture_launch(monkeypatch):
     async def fake_pipeline(*a, **kw):
         started["kwargs"] = kw
 
-    monkeypatch.setattr(jobs_module, "_run_gdrive_nas_pipeline", fake_pipeline)
+    monkeypatch.setattr(gdrive_pipeline, "_run_gdrive_nas_pipeline", fake_pipeline)
     return started
 
 
@@ -601,11 +603,11 @@ def test_spark_submission_carries_all_ai_options(gdrive_db, make_user, monkeypat
     async def fake_fetch(*a, **kw):
         return None
 
-    monkeypatch.setattr(jobs_module, "_list_drive_images", fake_list)
-    monkeypatch.setattr(jobs_module, "_existing_sizes", lambda p: {})
-    monkeypatch.setattr(jobs_module, "_fetch_and_store", fake_fetch)
-    monkeypatch.setattr(jobs_module, "os", types.SimpleNamespace(
-        path=jobs_module.os.path, makedirs=lambda *a, **kw: None,
+    monkeypatch.setattr(gdrive_pipeline, "_list_drive_images", fake_list)
+    monkeypatch.setattr(gdrive_pipeline, "_existing_sizes", lambda p: {})
+    monkeypatch.setattr(gdrive_pipeline, "_fetch_and_store", fake_fetch)
+    monkeypatch.setattr(gdrive_pipeline, "os", types.SimpleNamespace(
+        path=gdrive_pipeline.os.path, makedirs=lambda *a, **kw: None,
         listdir=lambda p: [f"{i}.jpg" for i in range(20)]))
 
     posted = {}
@@ -624,9 +626,9 @@ def test_spark_submission_carries_all_ai_options(gdrive_db, make_user, monkeypat
                 def json(): return {"job_id": "spark-1"}
             return R()
 
-    monkeypatch.setattr(jobs_module.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(spark_jobs.httpx, "AsyncClient", FakeClient)
 
-    asyncio.run(jobs_module._run_gdrive_nas_pipeline(
+    asyncio.run(gdrive_pipeline._run_gdrive_nas_pipeline(
         job_id, folder_ids=["folder-1"], picked_files=[], refresh_token="rt",
         body_fps=30, body_resolution="1920x1080", rain_fog=True, darkness=True,
         initial_access_token="at", initial_expires_in=3600,
@@ -702,11 +704,11 @@ def _run_pipeline_capture(gdrive_db, make_user, monkeypatch, uname, style):
     async def fake_fetch(*a, **kw):
         return None
 
-    monkeypatch.setattr(jobs_module, "_list_drive_images", fake_list)
-    monkeypatch.setattr(jobs_module, "_existing_sizes", lambda p: {})
-    monkeypatch.setattr(jobs_module, "_fetch_and_store", fake_fetch)
-    monkeypatch.setattr(jobs_module, "os", types.SimpleNamespace(
-        path=jobs_module.os.path, makedirs=lambda *a, **kw: None,
+    monkeypatch.setattr(gdrive_pipeline, "_list_drive_images", fake_list)
+    monkeypatch.setattr(gdrive_pipeline, "_existing_sizes", lambda p: {})
+    monkeypatch.setattr(gdrive_pipeline, "_fetch_and_store", fake_fetch)
+    monkeypatch.setattr(gdrive_pipeline, "os", types.SimpleNamespace(
+        path=gdrive_pipeline.os.path, makedirs=lambda *a, **kw: None,
         listdir=lambda p: [f"{i}.jpg" for i in range(20)]))
     posted = {}
 
@@ -724,8 +726,8 @@ def _run_pipeline_capture(gdrive_db, make_user, monkeypatch, uname, style):
                 def json(): return {"job_id": "spark-1"}
             return R()
 
-    monkeypatch.setattr(jobs_module.httpx, "AsyncClient", FakeClient)
-    asyncio.run(jobs_module._run_gdrive_nas_pipeline(
+    monkeypatch.setattr(spark_jobs.httpx, "AsyncClient", FakeClient)
+    asyncio.run(gdrive_pipeline._run_gdrive_nas_pipeline(
         job.id, folder_ids=["folder-1"], picked_files=[], refresh_token="rt",
         body_fps=30, body_resolution="1920x1080", rain_fog=True, darkness=True,
         initial_access_token="at", initial_expires_in=3600, style=style,
@@ -742,7 +744,7 @@ def test_spark_submission_forwards_style_fields(gdrive_db, make_user, monkeypatc
 def test_spark_submission_omits_unset_style_fields(gdrive_db, make_user, monkeypatch):
     """沒設定的欄位一個都不能送：送了 null 不保證 Spark 當成「關」。"""
     body = _run_pipeline_capture(gdrive_db, make_user, monkeypatch, "st2", None)
-    assert not any(k in body for k in jobs_module.STYLE_FIELDS)
+    assert not any(k in body for k in gdrive_pipeline.STYLE_FIELDS)
 
 
 def test_create_job_persists_and_forwards_style(
@@ -771,7 +773,7 @@ def test_create_job_without_style_sends_nothing_extra(
     assert r.status_code == 200, r.text
     assert started["kwargs"]["style"] == {}
     params = json.loads(gdrive_db.get(GDriveJob, r.json()["job_id"]).job_params)
-    assert not any(k in params for k in jobs_module.STYLE_FIELDS)
+    assert not any(k in params for k in gdrive_pipeline.STYLE_FIELDS)
 
 
 @pytest.mark.parametrize("bad", [
@@ -821,7 +823,7 @@ def test_resume_carries_style_and_allows_override(
 
 def test_spark_completed_at_is_parsed_to_naive_utc():
     from datetime import datetime
-    got = jobs_module._spark_completed_at({"completed_at": "2026-10-15T05:56:19.368211Z"})
+    got = spark_jobs._spark_completed_at({"completed_at": "2026-10-15T05:56:19.368211Z"})
     assert got == datetime(2026, 10, 15, 5, 56, 19, 368211)
     assert got.tzinfo is None
 
@@ -829,7 +831,7 @@ def test_spark_completed_at_is_parsed_to_naive_utc():
 def test_spark_completed_at_falls_back_to_now():
     from datetime import datetime, timedelta
     for spark in ({}, {"completed_at": None}, {"completed_at": "garbage"}):
-        assert datetime.utcnow() - jobs_module._spark_completed_at(spark) < timedelta(seconds=5)
+        assert datetime.utcnow() - spark_jobs._spark_completed_at(spark) < timedelta(seconds=5)
 
 
 def test_sync_records_completed_at_and_api_returns_stage_times(
@@ -840,7 +842,7 @@ def test_sync_records_completed_at_and_api_returns_stage_times(
     user = make_user("stamp1", "stamp1@example.com", password="pw")
     job = _mk_job(gdrive_db, user, "processing", PARAMS, spark_job_id="spark-t",
                   downloaded_at=datetime(2026, 10, 19, 2, 0, 0))
-    monkeypatch.setattr(jobs_module.httpx, "AsyncClient", _FakeSparkClient)
+    monkeypatch.setattr(spark_jobs.httpx, "AsyncClient", _FakeSparkClient)
     monkeypatch.setattr(_FakeSparkClient, "payload", {
         "status": "completed", "percent_complete": 100, "completed_at": "2026-10-19T03:30:00Z"})
 

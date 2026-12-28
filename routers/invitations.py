@@ -5,32 +5,31 @@ Admin/Reseller 產生邀請連結 → 分享給任何人 → 點連結接受
 import logging
 import secrets
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import or_, and_, func
+from fastapi.concurrency import run_in_threadpool
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 from datetime import datetime, timedelta
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, TypeAdapter, field_validator
 from typing import Optional
 
 from database import get_db
-from models import User, CameraInvitation, CameraAccess, RefreshToken
+from models import CameraInvitation, GuestGrant, RefreshToken, User
 from services.billing_v2 import assert_camera_unlocked
-from auth import (get_current_user, require_role, hash_password,
+from auth import (get_current_user, hash_password,
                   create_access_token, create_refresh_token)
 from audit import log_action
 from share_guard import assert_can_share, level_within, shareable_level
 from role_policies import role_allows
-from permissions.gate import perm_gate
+from permissions.catalog import GUEST_MAX_LEVEL, cap_level
+from permissions.engine import camera_relation
+from permissions.gate import require_perm
+from permissions.writes import ensure_org, grant_guest, revoke_guest
+from services.notify_prefs import default_on
 from config import settings
 from schemas import utc_iso
 from routers.auth import get_camera_token, _rate_limit
 
 router = APIRouter(prefix="/invitations", tags=["invitations"])
-
-
-def _assert_can_share(db: Session, current_user: User, camera_id: int, level: str) -> None:
-    """分享閘：一律交給 share_guard（子專案 1 緊急修補）。
-    修補前角色政策 camera.share.own 會直接放行，不看歸屬與等級——reseller 可對任意相機發連結。"""
-    assert_can_share(db, current_user, camera_id, level)
 
 
 def _assert_inviter_still_can_share(db: Session, inv: CameraInvitation) -> None:
@@ -125,12 +124,8 @@ def create_invitation(
     if invitee_email and _is_reserved_identity_email(invitee_email):
         raise HTTPException(400, "此 Email 為平台保留身分，不可作為分享對象")
 
-    with perm_gate(db, current_user, "link", body.camera_id, path="POST /invitations") as g:
-        if g.legacy:
-            # 計費 v2：鎖定相機不可建立分享（admin 例外）
-            assert_camera_unlocked(db, current_user, body.camera_id)
-
-            _assert_can_share(db, current_user, body.camera_id, body.permission_level)
+    require_perm(db, current_user, "link", body.camera_id)
+    assert_can_share(db, current_user, body.camera_id, body.permission_level)   # 不能分享高於自己的等級
 
     # 防重複：同相機同模式已有仍有效的連結（pending/accepted 皆算，連結可重複接受）→ 回傳現有連結
     existing_inv = db.query(CameraInvitation).filter(
@@ -159,6 +154,7 @@ def create_invitation(
     inv = CameraInvitation(
         token=token,
         inviter_id=current_user.id,
+        org_id=current_user.org_id,
         camera_id=body.camera_id,
         camera_name=body.camera_name or f"相機 #{body.camera_id}",
         note=body.note,
@@ -266,25 +262,12 @@ def accept_invitation(
         raise HTTPException(403, "此邀請連結限定特定 Email 使用")
     # 計費 v2：鎖定相機的邀請不可接受
     assert_camera_unlocked(db, current_user, inv.camera_id)
-    # 子專案 1：不可接受自己發的連結（否則得到 granted_by==自己 的擁有者列）；並重新驗證分享者資格
+    # 不可接受自己發的連結；並重新驗證分享者資格
     if inv.inviter_id == current_user.id:
         raise HTTPException(400, "不能接受自己建立的分享連結")
     _assert_inviter_still_can_share(db, inv)
 
-    # 若已有此相機的 camera_access：定案②以最新接受為準（可升可降），同步更新來源連結與分享者
-    existing = db.query(CameraAccess).filter(
-        CameraAccess.user_id == current_user.id,
-        CameraAccess.camera_id == inv.camera_id,
-    ).first()
-    if existing:
-        existing.permission_level = inv.permission_level
-        existing.granted_by = inv.inviter_id
-        existing.invitation_id = inv.id
-    else:
-        db.add(CameraAccess(camera_id=inv.camera_id, user_id=current_user.id,
-                             granted_by=inv.inviter_id,
-                             permission_level=inv.permission_level,
-                             invitation_id=inv.id))
+    _grant_from_invitation(db, inv, current_user)
 
     # status 標記為 accepted 僅供分享者檢視（不會使連結失效）；invitee_id 記錄最近一位接受者
     inv.status = "accepted"
@@ -295,9 +278,19 @@ def accept_invitation(
         inviter = db.query(User).filter(User.id == inv.inviter_id).first()
         if inviter and inviter.role in ("reseller", "symotus_admin"):
             current_user.reseller_id = inviter.id
+            ensure_org(db, current_user)
     db.commit()
 
     return {"message": f"已接受！相機「{inv.camera_name}」已加入您的儀表板", "camera_id": inv.camera_id}
+
+
+def _grant_from_invitation(db: Session, inv: CameraInvitation, user: User) -> None:
+    """接受連結 → 訪客授權（最高到縮時與下載）。同一人同一台相機以最新接受的連結為準，可升可降。
+    平台成員與負責的二房東本來就有完整權限，不寫訪客授權。"""
+    if camera_relation(db, user, inv.camera_id)[0] in ("platform", "owner_reseller"):
+        return
+    grant_guest(db, inv.camera_id, user.id, cap_level(inv.permission_level, GUEST_MAX_LEVEL), inv.id)
+    default_on(db, user.id, inv.camera_id)
 
 
 def _inherit_reseller_id(inviter: User) -> Optional[int]:
@@ -391,93 +384,99 @@ async def signup_via_invitation(
     """
     _rate_limit(request, "invite_signup", 5)
 
-    inv = db.query(CameraInvitation).filter(CameraInvitation.token == token).first()
-    if not inv:
-        raise HTTPException(404, "邀請連結不存在")
-    if inv.status == "revoked":
-        raise HTTPException(400, "此邀請已撤銷")
-    if inv.expires_at and inv.expires_at < datetime.utcnow():
-        raise HTTPException(400, "邀請連結已過期")
-    if inv.is_public:
-        raise HTTPException(400, "公開連結不需要帳號")
+    def create_account():
+        inv = db.query(CameraInvitation).filter(CameraInvitation.token == token).first()
+        if not inv:
+            raise HTTPException(404, "邀請連結不存在")
+        if inv.status == "revoked":
+            raise HTTPException(400, "此邀請已撤銷")
+        if inv.expires_at and inv.expires_at < datetime.utcnow():
+            raise HTTPException(400, "邀請連結已過期")
+        if inv.is_public:
+            raise HTTPException(400, "公開連結不需要帳號")
 
-    email = (body.email or "").strip().casefold()
-    if _is_reserved_identity_email(email):
-        raise HTTPException(400, "此 Email 不可用於註冊")
-    if inv.invitee_email and inv.invitee_email != email:
-        raise HTTPException(403, "此邀請連結限定特定 Email 使用")
-    if (inv.signup_count or 0) >= _signup_limit(inv):
-        raise HTTPException(400, "此連結的建帳名額已用完，請聯絡分享者")
-    _assert_inviter_still_can_share(db, inv)
+        email = (body.email or "").strip().casefold()
+        if _is_reserved_identity_email(email):
+            raise HTTPException(400, "此 Email 不可用於註冊")
+        if inv.invitee_email and inv.invitee_email != email:
+            raise HTTPException(403, "此邀請連結限定特定 Email 使用")
+        if (inv.signup_count or 0) >= _signup_limit(inv):
+            raise HTTPException(400, "此連結的建帳名額已用完，請聯絡分享者")
+        _assert_inviter_still_can_share(db, inv)
 
-    uname = (body.username or "").strip()
+        uname = (body.username or "").strip()
 
-    # email 衝突 → 仍然擋下：這是真的該叫他去登入的情況（他自己的 email 已有帳號）。
-    if db.query(User).filter(func.lower(User.email) == email).first():
-        raise HTTPException(400, "此 Email 已有帳號，請直接登入後接受邀請")
-    # 新 email 撞到別人的 username 字串本身：理論上不會發生（username 的 pattern
-    # ^[A-Za-z0-9._-]+$ 不含 "@"，而 email 必含 "@"，兩者字串不可能相等），保留是
-    # 為了日後若放寬 username pattern（例如允許 email 格式當帳號）時已有防護。
-    # 這屬於「email」端的衝突——無法靠改 username 解決，比照上面同樣擋下。
-    if db.query(User).filter(func.lower(User.username) == email).first():
-        raise HTTPException(400, "此 Email 已有帳號，請直接登入後接受邀請")
+        # email 衝突 → 仍然擋下：這是真的該叫他去登入的情況（他自己的 email 已有帳號）。
+        if db.query(User).filter(func.lower(User.email) == email).first():
+            raise HTTPException(400, "此 Email 已有帳號，請直接登入後接受邀請")
+        # 新 email 撞到別人的 username 字串本身：理論上不會發生（username 的 pattern
+        # ^[A-Za-z0-9._-]+$ 不含 "@"，而 email 必含 "@"，兩者字串不可能相等），保留是
+        # 為了日後若放寬 username pattern（例如允許 email 格式當帳號）時已有防護。
+        # 這屬於「email」端的衝突——無法靠改 username 解決，比照上面同樣擋下。
+        if db.query(User).filter(func.lower(User.username) == email).first():
+            raise HTTPException(400, "此 Email 已有帳號，請直接登入後接受邀請")
 
-    # username 撞號 → 自動改名，不擋下（見 _unique_username 註解：使用者不選
-    # 帳號名，拒絕等於死路）。
-    uname = _unique_username(db, uname)
+        # username 撞號 → 自動改名，不擋下（見 _unique_username 註解：使用者不選
+        # 帳號名，拒絕等於死路）。
+        uname = _unique_username(db, uname)
 
-    inviter = db.query(User).filter(User.id == inv.inviter_id).first()
-    # email 一律存正規化後的小寫（與 pydantic EmailStr 已小寫化的網域一致）；
-    # 登入改為大小寫不敏感比對（routers/auth.py：func.lower(User.email) == ...），
-    # 使用者不論原樣或任意大小寫輸入 email 都能登入，不會出現「只有一種大小寫能登入」的情況。
-    full_name = (body.full_name or "").strip() or None
-    user = User(
-        username=uname,
-        email=email,
-        full_name=full_name,
-        hashed_password=hash_password(body.password),
-        role="end_user",                 # 自助建帳一律最低權限
-        is_active=True,
-        camera_email=None,               # 非 admin 不綁 Camera Backend
-        created_by=inv.inviter_id,
-        reseller_id=_inherit_reseller_id(inviter) if inviter else None,
-    )
-    db.add(user)
-    db.flush()  # 取得 user.id；User＋CameraAccess＋signup_count＋status＋audit 留在同一筆
-                # transaction 一次 commit，避免中途失敗留下「帳號建好但沒有相機授權」的殘局
-
-    db.add(CameraAccess(camera_id=inv.camera_id, user_id=user.id,
-                        granted_by=inv.inviter_id,
-                        permission_level=inv.permission_level,
-                        invitation_id=inv.id))
-    inv.signup_count = (inv.signup_count or 0) + 1
-    inv.status = "accepted"
-    inv.invitee_id = user.id
-    inv.responded_at = datetime.utcnow()
-    log_action(db, user, "camera_invite_signup", "camera_invitation", inv.id,
-               f"camera_id={inv.camera_id} level={inv.permission_level} inviter={inv.inviter_id}")
-    db.commit()
-
-    camera_tokens = await get_camera_token(user.id, user.email, user.role, user.camera_email)
-    if not camera_tokens:
-        # 建帳／授權／signup_count 都已 commit，這裡失敗只是少了 camera token；
-        # limit=1 的連結名額已被這次消耗掉、無法重試，至少留下痕跡方便事後追查。
-        logger.warning(
-            f"camera_invite_signup: get_camera_token 失敗，invitation_id={inv.id} 新帳號 user_id={user.id}"
+        inviter = db.query(User).filter(User.id == inv.inviter_id).first()
+        # email 一律存正規化後的小寫（與 pydantic EmailStr 已小寫化的網域一致）；
+        # 登入改為大小寫不敏感比對（routers/auth.py：func.lower(User.email) == ...），
+        # 使用者不論原樣或任意大小寫輸入 email 都能登入，不會出現「只有一種大小寫能登入」的情況。
+        full_name = (body.full_name or "").strip() or None
+        user = User(
+            username=uname,
+            email=email,
+            full_name=full_name,
+            hashed_password=hash_password(body.password),
+            role="end_user",                 # 自助建帳一律最低權限
+            is_active=True,
+            camera_email=None,               # 非 admin 不綁 Camera Backend
+            created_by=inv.inviter_id,
+            reseller_id=_inherit_reseller_id(inviter) if inviter else None,
         )
-    access_token = create_access_token(user, db)
-    refresh = create_refresh_token()
-    db.add(RefreshToken(user_id=user.id, token=refresh,
-                        expires_at=datetime.utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)))
-    db.commit()
-    return {
-        "access_token": access_token,
-        "refresh_token": refresh,
-        "expires_in": settings.JWT_EXPIRE_MINUTES * 60,
-        "camera_access_token": camera_tokens.get("access_token"),
-        "camera_refresh_token": camera_tokens.get("refresh_token"),
-        "camera_id": inv.camera_id,
-    }
+        db.add(user)
+        db.flush()  # 取得 user.id；User＋訪客授權＋signup_count＋status＋audit 留在同一筆
+                    # transaction 一次 commit，避免中途失敗留下「帳號建好但沒有相機授權」的殘局
+
+        ensure_org(db, user)
+        _grant_from_invitation(db, inv, user)
+        inv.signup_count = (inv.signup_count or 0) + 1
+        inv.status = "accepted"
+        inv.invitee_id = user.id
+        inv.responded_at = datetime.utcnow()
+        log_action(db, user, "camera_invite_signup", "camera_invitation", inv.id,
+                   f"camera_id={inv.camera_id} level={inv.permission_level} inviter={inv.inviter_id}")
+        db.commit()
+        return inv, user, (user.id, user.email, user.role, user.camera_email)
+
+    inv, user, who = await run_in_threadpool(create_account)
+
+    camera_tokens = await get_camera_token(*who)
+
+    def issue_tokens():
+        if not camera_tokens:
+            # 建帳／授權／signup_count 都已 commit，這裡失敗只是少了 camera token；
+            # limit=1 的連結名額已被這次消耗掉、無法重試，至少留下痕跡方便事後追查。
+            logger.warning(
+                f"camera_invite_signup: get_camera_token 失敗，invitation_id={inv.id} 新帳號 user_id={user.id}"
+            )
+        access_token = create_access_token(user, db)
+        refresh = create_refresh_token()
+        db.add(RefreshToken(user_id=user.id, token=refresh,
+                            expires_at=datetime.utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)))
+        db.commit()
+        return {
+            "access_token": access_token,
+            "refresh_token": refresh,
+            "expires_in": settings.JWT_EXPIRE_MINUTES * 60,
+            "camera_access_token": camera_tokens.get("access_token"),
+            "camera_refresh_token": camera_tokens.get("refresh_token"),
+            "camera_id": inv.camera_id,
+        }
+
+    return await run_in_threadpool(issue_tokens)
 
 
 # ── 拒絕邀請（需登入）──────────────────────────────────────────────────────────
@@ -544,20 +543,11 @@ def cancel_invitation(
     inv = q.first()
     if not inv:
         raise HTTPException(404, "邀請不存在或無法撤銷")
-    # D2：只移除由本連結建立的授權；舊資料（invitation_id 為 NULL）以
-    # granted_by＋permission_level fallback，避免誤刪同相機其他模式的授權。
-    # 自我配對列（granted_by==user_id，訂閱通知自動建立）非邀請來源，
-    # 即使等級相同也絕不能被連結撤銷帶走。
-    db.query(CameraAccess).filter(
-        CameraAccess.camera_id == inv.camera_id,
-        or_(
-            CameraAccess.invitation_id == inv.id,
-            and_(CameraAccess.invitation_id.is_(None),
-                 CameraAccess.granted_by == inv.inviter_id,
-                 CameraAccess.granted_by != CameraAccess.user_id,
-                 CameraAccess.permission_level == inv.permission_level),
-        ),
-    ).delete(synchronize_session=False)
+    # 只收回由這條連結取得的訪客授權；從其他連結或組織授權取得的不受影響
+    for g in db.query(GuestGrant).filter(GuestGrant.camera_id == inv.camera_id,
+                                         GuestGrant.invitation_id == inv.id,
+                                         GuestGrant.revoked_at.is_(None)).all():
+        revoke_guest(db, g, "invitation_revoked")
     inv.status = "revoked"
     log_action(db, current_user, "revoke_invitation", "invitation", inv.id,
                f"camera={inv.camera_id} inviter={inv.inviter_id} invitee={inv.invitee_id}")

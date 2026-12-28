@@ -7,7 +7,7 @@ from models import BillingBill, BillingPlanV2, BillingSubscriptionV2
 from services.billing_dates import add_months
 from services.billing_v2 import (
     MAX_NEW_BILLS_PER_RUN, advance_subscription, assert_camera_unlocked, camera_billing_flags,
-    get_lock_map, invalidate_lock_cache, locked_serial_in_path,
+    get_lock_map, invalidate_lock_cache,
 )
 
 D = date
@@ -132,8 +132,6 @@ def test_鎖定只看最新一份訂閱(db, reseller, plan, make_user):
     old = _sub(db, reseller, plan, D(2026, 8, 1), status="ended", camera_serial="SER1")
     invalidate_lock_cache()
     assert get_lock_map(db)[44]["state"] == "ended"
-    assert locked_serial_in_path(db, "/homes/firmness/SER1/2026-09-01/120000.jpg")
-    assert not locked_serial_in_path(db, "/homes/firmness/SER10/x.jpg")
     # 重新開通（新訂閱，即使是 scheduled）就立即解鎖（spec S12b）
     _sub(db, reseller, plan, D(2026, 12, 1), status="scheduled")
     invalidate_lock_cache()

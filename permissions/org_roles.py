@@ -134,28 +134,28 @@ def _check_actions(org: Organization, actions) -> frozenset:
     return actions
 
 
-# ── 暫時防護（子專案 4A I1）：舊閘門改走 engine 後移除 ─────────
+# ── 平台職務的限制 ─────────
 def _tier_required_actions(org: Organization) -> Optional[frozenset]:
-    """平台與二房東組織成員的職務至少要有的動作；客戶組織不限制（回 None）。"""
-    if org.tier in ("admin", "reseller"):
+    """平台組織成員的職務至少要有的動作；其他組織不限制（回 None）。
+
+    /admin/* 與計費後台只檢查 users.role 是不是 symotus_admin，登入時也會拿到 Camera Backend 的
+    管理員 token。這些改成看職務之前，平台只能指派完整權限的職務，否則畫面說受限、實際上不受限。"""
+    if org.tier == "admin":
         return frozenset(ALL_ACTIONS) - TIER_FORBIDDEN[org.tier]
     return None
 
 
 def _assignable_msg() -> str:
-    return "暫時只能指派具備完整管理權限的職務（舊系統權限尚未依職務區分）"
+    return "平台組織暫時只能指派具備完整管理權限的職務"
 
 
 def is_assignable_tier_role(db: Session, org: Organization, role: OrgJobRole) -> bool:
-    """暫時防護（子專案 4A I1）：這個職務能不能指派給該組織的成員（前端下拉用同一條規則）。"""
+    """這個職務能不能指派給該組織的成員（前端下拉用同一條規則）。"""
     required = _tier_required_actions(org)
     return required is None or required <= actions_now(db, role.id)
 
 
 def assert_assignable_tier_role(db: Session, org: Organization, role: OrgJobRole) -> None:
-    """暫時防護（子專案 4A I1）：舊閘門改走 engine 後移除。
-    舊閘門與 Camera Backend token 只看 users.role（由組織層級決定），所以平台／二房東組織的成員
-    若職務權限較少，仍會拿到整套舊權限。在舊閘門改走 engine 前，這兩種組織只能指派完整管理權限的職務。"""
     if not is_assignable_tier_role(db, org, role):
         raise InvariantError(_assignable_msg())
 
@@ -198,7 +198,7 @@ def update_role(db: Session, role: OrgJobRole, *, name: Optional[str] = None,
         role.description = description.strip() or None
     if actions is not None:
         new = _check_actions(org, actions)
-        # 暫時防護（子專案 4A I1）：舊閘門改走 engine 後移除
+
         required = _tier_required_actions(org)
         if required is not None and not required <= new and member_count(db, role.id) > 0:
             raise InvariantError(_assignable_msg())
@@ -222,7 +222,7 @@ def delete_role(db: Session, role: OrgJobRole, *, move_to: Optional[OrgJobRole] 
     if members and move_to is None:
         raise InvariantError(f"還有 {len(members)} 位成員使用這個職務，請先指定他們改用的職務")
     if members and move_to is not None:
-        assert_assignable_tier_role(db, _org_of_role(db, role), move_to)  # 暫時防護（子專案 4A I1）：舊閘門改走 engine 後移除
+        assert_assignable_tier_role(db, _org_of_role(db, role), move_to)
     for u in members:
         u.job_role_id, u.job_role = move_to.id, move_to.template_key
     for inv in db.query(InviteToken).filter(InviteToken.job_role_id == role.id,
@@ -244,7 +244,7 @@ def assign_member(db: Session, user: User, org: Organization, role: OrgJobRole) 
     """把帳號放進 org 並套用 role；同時讓舊欄位 users.role 與組織層級一致。"""
     if role.org_id != org.id:
         raise InvariantError("職務不屬於這個組織")
-    assert_assignable_tier_role(db, org, role)  # 暫時防護（子專案 4A I1）：舊閘門改走 engine 後移除
+    assert_assignable_tier_role(db, org, role)
     old_org_id = user.org_id
     user.org_id, user.job_role_id, user.job_role = org.id, role.id, role.template_key
     user.role = TIER_LEGACY_ROLE[org.tier]

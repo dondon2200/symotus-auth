@@ -7,8 +7,8 @@ auth-service 被拖成 unhealthy、健康檢查與相簿列表一起 504。
 import asyncio
 import pytest
 
-import routers.cameras as cameras_mod
-from routers.cameras import get_camera_backend_token
+from services import camera_backend
+from services.camera_backend import get_camera_backend_token
 
 
 class FakeUser:
@@ -38,8 +38,8 @@ class FakeClient:
 @pytest.fixture(autouse=True)
 def _fakes(monkeypatch):
     calls.clear()
-    cameras_mod._cam_token_cache.clear()
-    monkeypatch.setattr(cameras_mod.httpx, "AsyncClient", FakeClient)
+    camera_backend._cam_token_cache.clear()
+    monkeypatch.setattr(camera_backend.httpx, "AsyncClient", FakeClient)
 
 
 def test_repeated_calls_mint_token_once():
@@ -67,9 +67,9 @@ def test_expiry_forces_refresh(monkeypatch):
     u = FakeUser()
     asyncio.run(get_camera_backend_token(u))
     # 讓快取過期
-    key = (u.camera_email, cameras_mod.to_backend_role(u.role), 0)
-    token, _exp = cameras_mod._cam_token_cache[key]
-    cameras_mod._cam_token_cache[key] = (token, cameras_mod._time.monotonic() - 1)
+    key = (u.camera_email, camera_backend.to_backend_role(u.role), 0)
+    token, _exp = camera_backend._cam_token_cache[key]
+    camera_backend._cam_token_cache[key] = (token, camera_backend._time.monotonic() - 1)
     asyncio.run(get_camera_backend_token(u))
     assert len(calls) == 2
 

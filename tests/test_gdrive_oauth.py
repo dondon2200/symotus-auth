@@ -10,14 +10,18 @@ import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from jose import jwt
+import jwt
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as OrmSession
 
 from database import SessionLocal, engine
 from models import GoogleDriveCredential, GDriveJob
-import routers.jobs as jobs_module
-from routers.jobs import router as jobs_router, DRIVE_SCOPE
+from services import gdrive_pipeline
+from services import google_oauth
+from services import spark_jobs
+from routers import gdrive as gdrive_routes, video_share
+from routers.jobs import router as jobs_router
+from services.google_oauth import DRIVE_SCOPE
 from auth import create_gdrive_oauth_ticket, decode_gdrive_oauth_ticket, create_google_bind_token
 from config import settings
 
@@ -39,6 +43,8 @@ def gdrive_db(db):
 def gdrive_client(gdrive_db):
     a = FastAPI()
     a.include_router(jobs_router)
+    a.include_router(gdrive_routes.router)
+    a.include_router(video_share.router)
     # base_url 必須是 https：state cookie 帶 secure=True，httpx 不會為 http 網址存下
     with TestClient(a, base_url="https://testserver") as c:
         yield c
@@ -105,7 +111,7 @@ def _query(url: str) -> dict:
 
 
 def test_oauth_url_requires_auth(gdrive_client):
-    assert gdrive_client.get("/jobs/gdrive/oauth/url").status_code == 403
+    assert gdrive_client.get("/jobs/gdrive/oauth/url").status_code == 401
 
 
 def test_oauth_url_returns_google_consent_url(gdrive_client, make_user, auth_headers, monkeypatch):
@@ -159,8 +165,8 @@ def test_callback_stores_credential(gdrive_client, gdrive_db, make_user, auth_he
     async def fake_email(access_token):
         return "u5@gmail.com"
 
-    monkeypatch.setattr(jobs_module, "_exchange_auth_code", fake_exchange)
-    monkeypatch.setattr(jobs_module, "_fetch_google_email", fake_email)
+    monkeypatch.setattr(google_oauth, "_exchange_auth_code", fake_exchange)
+    monkeypatch.setattr(google_oauth, "_fetch_google_email", fake_email)
 
     r = gdrive_client.get(f"/jobs/gdrive/oauth/callback?code=code-abc&state={state}",
                           follow_redirects=False)
@@ -184,8 +190,8 @@ def test_callback_upserts_existing_credential(gdrive_client, gdrive_db, make_use
     async def fake_email(access_token):
         return None
 
-    monkeypatch.setattr(jobs_module, "_exchange_auth_code", fake_exchange)
-    monkeypatch.setattr(jobs_module, "_fetch_google_email", fake_email)
+    monkeypatch.setattr(google_oauth, "_exchange_auth_code", fake_exchange)
+    monkeypatch.setattr(google_oauth, "_fetch_google_email", fake_email)
 
     gdrive_client.get(f"/jobs/gdrive/oauth/callback?code=c&state={state}", follow_redirects=False)
 
@@ -227,7 +233,7 @@ def test_callback_exchange_failure(gdrive_client, gdrive_db, make_user, auth_hea
     async def boom(code, redirect_uri="postmessage"):
         raise HTTPException(400, "Google 授權碼交換失敗（400）")
 
-    monkeypatch.setattr(jobs_module, "_exchange_auth_code", boom)
+    monkeypatch.setattr(google_oauth, "_exchange_auth_code", boom)
 
     r = gdrive_client.get(f"/jobs/gdrive/oauth/callback?code=c&state={state}",
                           follow_redirects=False)
@@ -256,7 +262,7 @@ def test_callback_no_refresh_token_writes_nothing(gdrive_client, gdrive_db, make
     async def fake_exchange(code, redirect_uri="postmessage"):
         return {"access_token": "at-only", "scope": DRIVE_SCOPE}  # 沒有 refresh_token
 
-    monkeypatch.setattr(jobs_module, "_exchange_auth_code", fake_exchange)
+    monkeypatch.setattr(google_oauth, "_exchange_auth_code", fake_exchange)
 
     r = gdrive_client.get(f"/jobs/gdrive/oauth/callback?code=c&state={state}",
                           follow_redirects=False)
@@ -274,8 +280,8 @@ def test_callback_clears_state_cookie_on_success(gdrive_client, gdrive_db, make_
     async def fake_email(access_token):
         return None
 
-    monkeypatch.setattr(jobs_module, "_exchange_auth_code", fake_exchange)
-    monkeypatch.setattr(jobs_module, "_fetch_google_email", fake_email)
+    monkeypatch.setattr(google_oauth, "_exchange_auth_code", fake_exchange)
+    monkeypatch.setattr(google_oauth, "_fetch_google_email", fake_email)
 
     r = gdrive_client.get(f"/jobs/gdrive/oauth/callback?code=c&state={state}",
                           follow_redirects=False)
@@ -290,7 +296,7 @@ def test_callback_clears_state_cookie_on_failure(gdrive_client, gdrive_db, make_
     async def boom(code, redirect_uri="postmessage"):
         raise HTTPException(400, "boom")
 
-    monkeypatch.setattr(jobs_module, "_exchange_auth_code", boom)
+    monkeypatch.setattr(google_oauth, "_exchange_auth_code", boom)
 
     r = gdrive_client.get(f"/jobs/gdrive/oauth/callback?code=c&state={state}",
                           follow_redirects=False)
@@ -319,12 +325,12 @@ def test_callback_store_failure_redirects_to_reason_store(gdrive_client, gdrive_
     async def fake_email(access_token):
         return None
 
-    async def boom_upsert(db, user_id, refresh_token, google_email, scope):
+    def boom_upsert(db, user_id, refresh_token, google_email, scope):
         raise IntegrityError("insert", {}, Exception("unique(user_id)"))
 
-    monkeypatch.setattr(jobs_module, "_exchange_auth_code", fake_exchange)
-    monkeypatch.setattr(jobs_module, "_fetch_google_email", fake_email)
-    monkeypatch.setattr(jobs_module, "_upsert_drive_credential", boom_upsert)
+    monkeypatch.setattr(google_oauth, "_exchange_auth_code", fake_exchange)
+    monkeypatch.setattr(google_oauth, "_fetch_google_email", fake_email)
+    monkeypatch.setattr(google_oauth, "_upsert_drive_credential", boom_upsert)
 
     r = gdrive_client.get(f"/jobs/gdrive/oauth/callback?code=c&state={state}",
                           follow_redirects=False)
@@ -358,7 +364,7 @@ def _patch_google_token_status(monkeypatch, status_code: int, text: str = ""):
         async def post(self, *a, **kw):
             return _FakeGoogleResponse(status_code, text)
 
-    monkeypatch.setattr(jobs_module.httpx, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr(spark_jobs.httpx, "AsyncClient", _FakeAsyncClient)
 
 
 @pytest.mark.parametrize("status_code", [400, 401])
@@ -367,8 +373,8 @@ def test_refresh_access_token_rejection_raises_runtime_error(monkeypatch, status
     _patch_google_token_status(monkeypatch, status_code, "invalid_grant")
     import asyncio
     with pytest.raises(RuntimeError) as exc_info:
-        asyncio.run(jobs_module._refresh_access_token("rt-x"))
-    assert not isinstance(exc_info.value, jobs_module.TransientGoogleError)
+        asyncio.run(google_oauth._refresh_access_token("rt-x"))
+    assert not isinstance(exc_info.value, google_oauth.TransientGoogleError)
 
 
 @pytest.mark.parametrize("status_code", [403, 429, 500, 502, 503])
@@ -376,8 +382,8 @@ def test_refresh_access_token_transient_raises_transient_error(monkeypatch, stat
     """403（quota/使用者速率限制）/429/5xx 是 Google 端暫時性問題，不代表授權已死。"""
     _patch_google_token_status(monkeypatch, status_code, "server busy")
     import asyncio
-    with pytest.raises(jobs_module.TransientGoogleError):
-        asyncio.run(jobs_module._refresh_access_token("rt-x"))
+    with pytest.raises(google_oauth.TransientGoogleError):
+        asyncio.run(google_oauth._refresh_access_token("rt-x"))
 
 
 @pytest.mark.parametrize("status_code,expected_http_status", [(400, 409), (429, 503), (500, 503)])
@@ -408,7 +414,7 @@ def test_create_job_bound_credential_classifies_google_status(
     async def fake_pipeline(*a, **kw):
         pytest.fail("不該啟動 pipeline")
 
-    monkeypatch.setattr(jobs_module, "_run_gdrive_nas_pipeline", fake_pipeline)
+    monkeypatch.setattr(gdrive_pipeline, "_run_gdrive_nas_pipeline", fake_pipeline)
     _patch_google_token_status(monkeypatch, status_code)
 
     r = gdrive_client.post("/jobs/gdrive", headers=auth_headers(user), json=_job_body())
@@ -448,8 +454,8 @@ def test_create_job_uses_bound_credential(gdrive_client, gdrive_db, make_user, a
         started["args"] = a
         started["kwargs"] = kw
 
-    monkeypatch.setattr(jobs_module, "_refresh_access_token", fake_refresh)
-    monkeypatch.setattr(jobs_module, "_run_gdrive_nas_pipeline", fake_pipeline)
+    monkeypatch.setattr(google_oauth, "_refresh_access_token", fake_refresh)
+    monkeypatch.setattr(gdrive_pipeline, "_run_gdrive_nas_pipeline", fake_pipeline)
 
     r = gdrive_client.post("/jobs/gdrive", headers=auth_headers(user), json=_job_body())
     assert r.status_code == 200
@@ -481,8 +487,8 @@ def test_create_job_still_accepts_auth_code(gdrive_client, gdrive_db, make_user,
         started["args"] = a
         started["kwargs"] = kw
 
-    monkeypatch.setattr(jobs_module, "_exchange_auth_code", fake_exchange)
-    monkeypatch.setattr(jobs_module, "_run_gdrive_nas_pipeline", fake_pipeline)
+    monkeypatch.setattr(google_oauth, "_exchange_auth_code", fake_exchange)
+    monkeypatch.setattr(gdrive_pipeline, "_run_gdrive_nas_pipeline", fake_pipeline)
 
     r = gdrive_client.post("/jobs/gdrive", headers=auth_headers(user),
                            json=_job_body(auth_code="legacy-code"))
@@ -512,8 +518,8 @@ def test_create_job_new_path_refresh_token_dead_returns_409(
     async def fake_pipeline(*a, **kw):
         pytest.fail("不該啟動 pipeline")
 
-    monkeypatch.setattr(jobs_module, "_refresh_access_token", dead_refresh)
-    monkeypatch.setattr(jobs_module, "_run_gdrive_nas_pipeline", fake_pipeline)
+    monkeypatch.setattr(google_oauth, "_refresh_access_token", dead_refresh)
+    monkeypatch.setattr(gdrive_pipeline, "_run_gdrive_nas_pipeline", fake_pipeline)
 
     r = gdrive_client.post("/jobs/gdrive", headers=auth_headers(user), json=_job_body())
     assert r.status_code == 409
@@ -536,8 +542,8 @@ def test_create_job_new_path_network_error_returns_503(
     async def fake_pipeline(*a, **kw):
         pytest.fail("不該啟動 pipeline")
 
-    monkeypatch.setattr(jobs_module, "_refresh_access_token", flaky_refresh)
-    monkeypatch.setattr(jobs_module, "_run_gdrive_nas_pipeline", fake_pipeline)
+    monkeypatch.setattr(google_oauth, "_refresh_access_token", flaky_refresh)
+    monkeypatch.setattr(gdrive_pipeline, "_run_gdrive_nas_pipeline", fake_pipeline)
 
     r = gdrive_client.post("/jobs/gdrive", headers=auth_headers(user), json=_job_body())
     assert r.status_code == 503
@@ -560,8 +566,8 @@ def test_create_job_new_path_unexpected_error_propagates(
     async def fake_pipeline(*a, **kw):
         pytest.fail("不該啟動 pipeline")
 
-    monkeypatch.setattr(jobs_module, "_refresh_access_token", buggy_refresh)
-    monkeypatch.setattr(jobs_module, "_run_gdrive_nas_pipeline", fake_pipeline)
+    monkeypatch.setattr(google_oauth, "_refresh_access_token", buggy_refresh)
+    monkeypatch.setattr(gdrive_pipeline, "_run_gdrive_nas_pipeline", fake_pipeline)
 
     with pytest.raises(ValueError, match="unexpected bug"):
         gdrive_client.post("/jobs/gdrive", headers=auth_headers(user), json=_job_body())
@@ -600,7 +606,7 @@ def test_picker_token_returns_access_token(gdrive_client, gdrive_db, make_user, 
         assert refresh_token == "rt-6d"
         return {"access_token": "at-6d", "expires_in": 3599}
 
-    monkeypatch.setattr(jobs_module, "_refresh_access_token", fake_refresh)
+    monkeypatch.setattr(google_oauth, "_refresh_access_token", fake_refresh)
 
     body = gdrive_client.post("/jobs/gdrive/oauth/token", headers=auth_headers(user)).json()
     assert body == {"access_token": "at-6d", "expires_in": 3599}
@@ -614,7 +620,7 @@ def test_picker_token_revoked_refresh_token(gdrive_client, gdrive_db, make_user,
     async def dead_refresh(refresh_token):
         raise RuntimeError("refresh token 失效（400）")
 
-    monkeypatch.setattr(jobs_module, "_refresh_access_token", dead_refresh)
+    monkeypatch.setattr(google_oauth, "_refresh_access_token", dead_refresh)
 
     r = gdrive_client.post("/jobs/gdrive/oauth/token", headers=auth_headers(user))
     assert r.status_code == 409
@@ -630,7 +636,7 @@ def test_picker_token_network_error_returns_503(gdrive_client, gdrive_db, make_u
     async def flaky_refresh(refresh_token):
         raise httpx.ConnectError("connection refused")
 
-    monkeypatch.setattr(jobs_module, "_refresh_access_token", flaky_refresh)
+    monkeypatch.setattr(google_oauth, "_refresh_access_token", flaky_refresh)
 
     r = gdrive_client.post("/jobs/gdrive/oauth/token", headers=auth_headers(user))
     assert r.status_code == 503
@@ -647,7 +653,7 @@ def test_picker_token_unexpected_error_propagates_as_500(
     async def buggy_refresh(refresh_token):
         raise ValueError("unexpected bug")
 
-    monkeypatch.setattr(jobs_module, "_refresh_access_token", buggy_refresh)
+    monkeypatch.setattr(google_oauth, "_refresh_access_token", buggy_refresh)
 
     # TestClient 預設會把伺服器端未攔截的例外重新拋出（而非包成 500 回應），
     # 這正是我們要驗證的：非 RuntimeError/httpx 錯誤不能被吞掉偽裝成 409。
@@ -682,7 +688,7 @@ def test_picker_token_cross_user_isolation(gdrive_client, gdrive_db, make_user, 
         seen_tokens.append(refresh_token)
         return {"access_token": f"at-for-{refresh_token}", "expires_in": 3600}
 
-    monkeypatch.setattr(jobs_module, "_refresh_access_token", fake_refresh)
+    monkeypatch.setattr(google_oauth, "_refresh_access_token", fake_refresh)
 
     body_b = gdrive_client.post("/jobs/gdrive/oauth/token", headers=auth_headers(user_b)).json()
     assert seen_tokens == ["rt-b-token"]
@@ -699,7 +705,7 @@ def test_disconnect_cross_user_isolation(gdrive_client, gdrive_db, make_user, au
     async def fake_revoke(token):
         pass
 
-    monkeypatch.setattr(jobs_module, "_revoke_google_token", fake_revoke)
+    monkeypatch.setattr(google_oauth, "_revoke_google_token", fake_revoke)
 
     r = gdrive_client.delete("/jobs/gdrive/oauth", headers=auth_headers(user_b))
     assert r.status_code == 200
@@ -721,7 +727,7 @@ def test_disconnect_deletes_credential(gdrive_client, gdrive_db, make_user, auth
     async def fake_revoke(token):
         called["token"] = token
 
-    monkeypatch.setattr(jobs_module, "_revoke_google_token", fake_revoke)
+    monkeypatch.setattr(google_oauth, "_revoke_google_token", fake_revoke)
 
     r = gdrive_client.delete("/jobs/gdrive/oauth", headers=auth_headers(user))
     assert r.status_code == 200
@@ -745,7 +751,7 @@ def test_callback_exchange_non_json_body_redirects_to_reason_exchange(
     async def bad_json(code, redirect_uri="postmessage"):
         raise json.JSONDecodeError("Expecting value", "<html>captive portal</html>", 0)
 
-    monkeypatch.setattr(jobs_module, "_exchange_auth_code", bad_json)
+    monkeypatch.setattr(google_oauth, "_exchange_auth_code", bad_json)
 
     r = gdrive_client.get(f"/jobs/gdrive/oauth/callback?code=c&state={state}",
                           follow_redirects=False)
@@ -764,7 +770,7 @@ def test_callback_exchange_non_dict_body_redirects_to_reason_exchange(
     async def returns_list(code, redirect_uri="postmessage"):
         return ["unexpected", "list"]
 
-    monkeypatch.setattr(jobs_module, "_exchange_auth_code", returns_list)
+    monkeypatch.setattr(google_oauth, "_exchange_auth_code", returns_list)
 
     r = gdrive_client.get(f"/jobs/gdrive/oauth/callback?code=c&state={state}",
                           follow_redirects=False)
@@ -787,8 +793,8 @@ def test_callback_store_failure_rolls_back_pending_insert(
     async def fake_email(access_token):
         return None
 
-    monkeypatch.setattr(jobs_module, "_exchange_auth_code", fake_exchange)
-    monkeypatch.setattr(jobs_module, "_fetch_google_email", fake_email)
+    monkeypatch.setattr(google_oauth, "_exchange_auth_code", fake_exchange)
+    monkeypatch.setattr(google_oauth, "_fetch_google_email", fake_email)
 
     def failing_commit(self):
         raise IntegrityError("insert", {}, Exception("unique(user_id)"))

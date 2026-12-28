@@ -2,7 +2,6 @@
 import pytest
 from fastapi import HTTPException
 
-import permissions.settings as ps
 from permissions.decide import decide, raise_for
 from permissions.engine import Decision
 from permissions.writes import add_reseller_customer, create_org, set_member, set_ownership
@@ -14,16 +13,9 @@ CAM = 7
 @pytest.fixture()
 def s(monkeypatch):
     factory = make_factory()
-    monkeypatch.setattr(ps, "session_factory", factory)
-    ps.invalidate()
     s = factory()
     yield s
-    s.close(); ps.invalidate()
-
-
-def test_set_mode_accepts_new(s):
-    ps.set_engine_mode(s, "new")
-    assert ps.get_engine_mode() == "new"
+    s.close()
 
 
 def test_camera_action_uses_can(s):

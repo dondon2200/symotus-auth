@@ -11,13 +11,13 @@ from audit import log_action
 from auth import get_current_user, hash_password
 from config import settings
 from database import get_db
-from models import CameraAccess, CameraGrant, GuestGrant, InviteToken, CameraOwnership, Organization, OrgJobRole, RefreshToken, ResellerCustomer, User
+from models import CameraGrant, GuestGrant, InviteToken, CameraOwnership, Organization, OrgJobRole, RefreshToken, ResellerCustomer, User
 from permissions import org_roles
 from permissions.catalog import CAMERA_ACTIONS, TIER_FORBIDDEN, TIER_LEGACY_ROLE
 from permissions.engine import can, can_manage, can_org, check_user_and_org, member_actions, visible_camera_ids
 from permissions.writes import InvariantError as WritesInvariant
-from permissions.writes import (active_guest_grant, add_reseller_customer, create_org, get_or_create_admin_org,
-                                grant_camera, revoke_grant, revoke_guest, set_ownership)
+from permissions.writes import (active_guest_grant, add_reseller_customer, create_org,
+                                grant_camera, revoke_grant, revoke_guest, transfer_ownership)
 from services.billing_v2 import assert_camera_unlocked
 
 router = APIRouter(prefix="/orgs", tags=["orgs"])
@@ -450,14 +450,8 @@ def transfer_member(org_id: int, user_id: int, body: MemberPatch, db: Session = 
     from_org = m.org_id
     src_org = db.get(Organization, from_org) if from_org else None
     from_tier = src_org.tier if src_org else None
-    # 舊表同步依每個帳號的 camera_access 推導組織授權與相機歸屬：帳號一搬，授權／歸屬會跟著人走。
-    # 非邀請連結來源的列（被授權或授權別人，判斷同 permissions.sync._is_link）要先由管理員處理
-    if db.query(CameraAccess).filter(
-            (CameraAccess.user_id == m.id) | (CameraAccess.granted_by == m.id),
-            CameraAccess.invitation_id.is_(None) | (CameraAccess.invitation_id == 0)).first():
-        raise HTTPException(400, "這個帳號還有相機分享（被分享或分享給別人），請先處理這些相機分享再移動組織")
     _invariant(db, org_roles.assign_member, m, target, role)
-    # 舊欄位 reseller_id 會讓同步替（舊二房東, 新組織）補客戶關係，搬移時一律清掉
+    # 舊欄位 reseller_id 會讓 ensure_org 替（舊二房東, 新組織）補客戶關係，搬移時一律清掉
     m.reseller_id = None
     _sync_camera_binding(db, m, target, from_tier)
     if from_tier != target.tier:
@@ -512,7 +506,7 @@ def create_org_invite(org_id: int, body: OrgInviteCreate, db: Session = Depends(
                       user: User = Depends(get_current_user)):
     o = _require_manage(db, user, "members", org_id)
     role = _assignable_role(db, user, org_id, body.job_role_id)
-    try:  # 暫時防護（子專案 4A I1）：舊閘門改走 engine 後移除
+    try:
         org_roles.assert_assignable_tier_role(db, o, role)
     except org_roles.InvariantError as e:
         raise HTTPException(400, str(e))
@@ -555,7 +549,7 @@ def revoke_org_invite(org_id: int, token: str, db: Session = Depends(get_db),
     return {"ok": True}
 
 
-# ── 跨組織授權、客戶關係、相機歸屬（決策 9：API 寫入的授權不被舊表同步覆寫）──
+# ── 跨組織授權、客戶關係、相機歸屬 ──
 
 _GRANT_DENY = {
     "not_owner": "這台相機不是你負責的", "not_customer": "對方不是你的客戶組織",
@@ -597,7 +591,6 @@ def delete_grant(org_id: int, grant_id: int, db: Session = Depends(get_db),
     actor_org, acts = _actor(db, user)
     if "grant" not in acts or (actor_org.tier != "admin" and actor_org.id != g.granted_by_org_id):
         raise HTTPException(403, "只有授權方可以撤銷")
-    g.source = "manual"  # 標記為 API 管理，同步不再補回
     revoke_grant(db, g, "manual_revoke")
     log_action(db, user, "grant.revoke", "camera_grant", g.id, f"camera={g.camera_id} org={org_id}")
     db.commit()
@@ -654,19 +647,7 @@ def put_ownership(camera_id: int, body: OwnershipBody, db: Session = Depends(get
     _require_platform(db, user, "grant")
     prev = db.get(CameraOwnership, camera_id)
     prev_org = prev.reseller_org_id if prev else None
-    _invariant(db, set_ownership, camera_id, body.reseller_org_id, source="manual", by=user.id)
-    # 主規格不變條件：授權方只能是平台或目前的負責二房東。換手後舊二房東發出的授權一律撤銷，
-    # 並標成 manual，讓舊表同步不再補回（engine 不會再檢查授權方，不撤銷的話舊二房東的客戶會繼續看得到）
-    keep = {get_or_create_admin_org(db).id, body.reseller_org_id}
-    stale = db.query(CameraGrant).filter(CameraGrant.camera_id == camera_id,
-                                         CameraGrant.revoked_at.is_(None)).all()
-    revoked = 0
-    for g in stale:
-        if g.granted_by_org_id in keep:
-            continue
-        g.source = "manual"
-        revoke_grant(db, g, "ownership_changed")
-        revoked += 1
+    revoked = _invariant(db, transfer_ownership, camera_id, body.reseller_org_id, by=user.id)
     log_action(db, user, "camera.ownership", "camera", camera_id,
                f"{prev_org} -> {body.reseller_org_id} revoked_grants={revoked}")
     db.commit()
@@ -718,23 +699,13 @@ def camera_guests(camera_id: int, db: Session = Depends(get_db), user: User = De
 @cam_router.delete("/camera-overview/{camera_id}/guests/{user_id}")
 def revoke_camera_guest(camera_id: int, user_id: int, db: Session = Depends(get_db),
                         user: User = Depends(get_current_user)):
-    """撤銷訪客：刪掉推導出這筆訪客授權的舊表列（否則下一輪同步會補回），再撤銷訪客授權。"""
+    """撤銷訪客授權。"""
     _require_platform_member(db, user, "只有平台成員可以撤銷訪客")
     _require_platform(db, user, "grant")  # 寫入動作要職務有 grant，不只是平台成員
     gg = active_guest_grant(db, camera_id, user_id)
     if gg is None:
         raise HTTPException(404, "這台相機沒有這位訪客")
-    guest = db.get(User, user_id)
-    # 自我授權列（granted_by == user_id）同步時不當訪客來源，不能刪
-    q = db.query(CameraAccess).filter(CameraAccess.camera_id == camera_id, CameraAccess.user_id == user_id,
-                                      CameraAccess.granted_by != CameraAccess.user_id)
-    if guest is not None and guest.org_id is not None:
-        q = q.filter(CameraAccess.invitation_id.isnot(None), CameraAccess.invitation_id != 0)
-    removed = 0
-    for a in q.all():
-        db.delete(a)
-        removed += 1
     revoke_guest(db, gg, "manual_revoke")
-    log_action(db, user, "guest.revoke", "camera", camera_id, f"user={user_id} rows={removed}")
+    log_action(db, user, "guest.revoke", "camera", camera_id, f"user={user_id}")
     db.commit()
-    return {"ok": True, "removed_access_rows": removed}
+    return {"ok": True}

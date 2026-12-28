@@ -7,8 +7,8 @@ LINE-A 就一直被擋。
 """
 import asyncio
 
-import routers.cameras as cameras_mod
-from routers.cameras import _is_following_oa_any
+from routers import camera_notify
+from routers.camera_notify import _is_following_oa_any
 
 
 class _Acc:
@@ -23,7 +23,7 @@ def test_passes_when_any_account_is_following(monkeypatch):
         calls.append(line_id)
         return line_id == "LINE-B"  # 只有 LINE-B 是好友
 
-    monkeypatch.setattr(cameras_mod, "_is_following_oa", fake_is_following)
+    monkeypatch.setattr(camera_notify, "_is_following_oa", fake_is_following)
 
     accounts = [_Acc("LINE-A"), _Acc("LINE-B")]
     result = asyncio.run(_is_following_oa_any(accounts))
@@ -35,7 +35,7 @@ def test_fails_when_no_account_is_following(monkeypatch):
     async def fake_is_following(line_id):
         return False
 
-    monkeypatch.setattr(cameras_mod, "_is_following_oa", fake_is_following)
+    monkeypatch.setattr(camera_notify, "_is_following_oa", fake_is_following)
 
     accounts = [_Acc("LINE-A"), _Acc("LINE-C")]
     result = asyncio.run(_is_following_oa_any(accounts))
@@ -51,7 +51,7 @@ def test_short_circuits_on_first_match(monkeypatch):
         calls.append(line_id)
         return line_id == "LINE-A"
 
-    monkeypatch.setattr(cameras_mod, "_is_following_oa", fake_is_following)
+    monkeypatch.setattr(camera_notify, "_is_following_oa", fake_is_following)
 
     accounts = [_Acc("LINE-A"), _Acc("LINE-B"), _Acc("LINE-C")]
     result = asyncio.run(_is_following_oa_any(accounts))

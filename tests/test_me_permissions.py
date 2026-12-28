@@ -5,7 +5,6 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-import permissions.settings as ps
 from auth import create_access_token
 from database import get_db
 from permissions.catalog import invalidate_role_actions_cache
@@ -19,7 +18,6 @@ from tests.perm_helpers import make_factory, add_user
 def env():
     invalidate_role_actions_cache(); invalidate_lock_cache()
     s = make_factory()()
-    ps.invalidate()
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[get_db] = lambda: s
@@ -34,7 +32,7 @@ def env():
     with TestClient(app) as c:
         yield dict(s=s, c=c, r1=r1, mgr=mgr, loner=loner, hdr=hdr)
     s.close()
-    ps.invalidate(); invalidate_role_actions_cache(); invalidate_lock_cache()
+    invalidate_role_actions_cache(); invalidate_lock_cache()
 
 
 def test_no_camera_param_omits_cameras(env):
@@ -44,7 +42,7 @@ def test_no_camera_param_omits_cameras(env):
     assert "cameras" not in b
     assert b["org"] == {"id": env["r1"].id, "tier": "reseller", "job_role": "reseller.manager",
                         "job_role_id": env["mgr"].job_role_id, "job_role_name": "管理員"}
-    assert b["engine_mode"] in ("legacy", "shadow", "new")
+    assert b["engine_mode"] == "new"
     assert "camera.create" in b["role_keys"]
 
 

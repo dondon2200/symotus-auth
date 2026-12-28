@@ -2,6 +2,9 @@
 
 > 將 Auth Service（FastAPI + PostgreSQL）部署到自己的伺服器，並以 GitHub Actions 自動建置、推送映像、部署上線。
 > 本文件為「執行說明」，照做即可。
+> **2026-12-28：本文件描述的是「auth 獨立部署」的舊做法，正式站不是這樣跑的。** 正式站與前端共用一份 compose，
+> 由 symotus-frontend 的 `scripts/deploy/deploy.sh` 部署；備份、還原、退版看 `../symotus-frontend/docs/DEPLOY_CONFIG_CHECKLIST.md`。
+> 以下只在需要單獨架一套 auth 時參考。
 > 建立日期：2026-06-02 ｜ 加入 CI/CD：2026-06-02
 
 ---
@@ -13,7 +16,7 @@
 | `auth-service` | FastAPI（uvicorn）認證／權限中心 | **8001** |
 | `auth-db` | PostgreSQL 16 | 5432（建議僅綁 localhost，不對外） |
 
-- 啟動時會**自動建表**（`Base.metadata.create_all`）並補欄位，無需手動 migration。
+- 啟動時會**自動升級 schema**（Alembic，`schema_migrations/`），無需手動 migration；升級失敗就不啟動。
 - 健康檢查端點：`GET /health` → `{"status":"ok","service":"symotus-auth"}`
 - API 文件：`/docs`
 
@@ -399,9 +402,7 @@ docker compose up -d
    ```
    還原：`cat backup.sql | docker compose exec -T auth-db psql -U postgres symotus_auth`
 
-2. **寫死的 Camera service key**：`routers/auth.py`、`routers/cameras.py`、`routers/jobs.py`、`routers/admin.py` 內 `CAMERA_SERVICE_KEY` 為明碼，且須與 Camera Backend 約定值一致。
-   - 上機前確認此 key 與後端相符，否則 `/cameras/*`、`/jobs/*` proxy 會失敗。
-   - 建議後續改為讀取環境變數（目前為硬編碼）。
+2. **Camera service key**：由環境變數 `CAMERA_SERVICE_KEY` 提供，須與 Camera Backend 約定值一致，否則相機代理全部失敗。
 
 3. **JWT_SECRET**：務必使用高強度隨機值；更換後所有既有 token 會失效（使用者需重新登入）。
 

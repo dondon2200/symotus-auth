@@ -1,5 +1,6 @@
 """R-015 照片打包下載：日期範圍、串流 zip、簽章網址與權限閘門。"""
 import asyncio
+import inspect
 import io
 import time
 import zipfile
@@ -7,9 +8,9 @@ import zipfile
 import pytest
 from fastapi import HTTPException
 
-import routers.cameras as cameras_mod
+from routers import camera_media
+from services import camera_backend
 import routers.public_camera as public_mod
-from policies import invalidate_cache
 from services.photo_archive import (
     ArchiveRangeError, EMPTY_NOTE_NAME, FAILED_LIST_NAME, MAX_DAYS, parse_range, stream_zip,
 )
@@ -142,42 +143,23 @@ def test_下載路徑不會被公開分享的_token_路由接走():
     import os
     os.environ.setdefault("CAMERA_SERVICE_KEY", "x")
     from main import app
-    from starlette.routing import Match
-    scope = {"type": "http", "method": "GET", "path": "/cameras/public/photo-archive/zip"}
-    first = next(r for r in app.routes if r.matches(scope)[0] == Match.FULL)
-    assert first.endpoint is public_mod.download_photo_archive
+    from fastapi.testclient import TestClient
+    # 直接打路由看誰接到：缺必填參數時，照片打包端點會回 422；被 /{token} 路由接走則是別的結果
+    r = TestClient(app).get("/cameras/public/photo-archive/zip")
+    assert r.status_code == 422
+    expected = set(inspect.signature(public_mod.download_photo_archive).parameters)
+    assert {e["loc"][-1] for e in r.json()["detail"]} <= expected
 
 
 # ── 取得下載網址的權限閘門 ────────────────────────────────────────────
 
-class FakeUser:
-    id = 11
-    role = "end_user"
-    camera_email = None
-    is_active = True
-
-
-class FakeAccess:
-    def __init__(self, level):
-        self.camera_id = 7
-        self.user_id = 11
-        self.granted_by = 99
-        self.permission_level = level
-
-
-class FakeQuery:
-    def __init__(self, rows): self._rows = rows
-    def filter(self, *a, **k): return self
-    def all(self): return self._rows
-    def first(self): return self._rows[0] if self._rows else None
-
-
-class AccessDb:
-    def __init__(self, level): self._level = level
-    def query(self, model):
-        if getattr(model, "__name__", "") == "CameraAccess":
-            return FakeQuery([FakeAccess(self._level)] if self._level else [])
-        return FakeQuery([])
+def _user_with(level):
+    from tests.perm_helpers import add_user, guest_camera, make_factory
+    s = make_factory()()
+    u = add_user(s, 11)
+    if level:
+        guest_camera(s, 7, u, level)
+    return s, u
 
 
 class FakeRequest:
@@ -187,12 +169,10 @@ class FakeRequest:
 
 @pytest.fixture()
 def no_network(monkeypatch):
-    invalidate_cache()
     async def _tok(user): return "tok"
-    monkeypatch.setattr(cameras_mod, "get_camera_backend_token", _tok)
-    monkeypatch.setattr(cameras_mod, "assert_camera_unlocked", lambda db, user, cid: None)
+    monkeypatch.setattr(camera_backend, "get_camera_backend_token", _tok)
     async def _serial(tok, cid): return "SN1"
-    monkeypatch.setattr(cameras_mod, "camera_serial_for_archive", _serial)
+    monkeypatch.setattr(camera_media, "camera_serial_for_archive", _serial)
 
     class _Resp:
         status_code = 200
@@ -201,16 +181,17 @@ def no_network(monkeypatch):
         async def __aenter__(self): return self
         async def __aexit__(self, *a): return False
         async def get(self, *a, **k): return _Resp()
-    monkeypatch.setattr(cameras_mod.httpx, "AsyncClient", _Client)
+    monkeypatch.setattr(camera_backend.httpx, "AsyncClient", _Client)
 
 
-def _create(db, body):
-    return asyncio.run(cameras_mod.create_photo_archive_link(
-        camera_id=7, request=FakeRequest(body), current_user=FakeUser(), db=db))
+def _create(level, body):
+    db, user = _user_with(level)
+    return asyncio.run(camera_media.create_photo_archive_link(
+        camera_id=7, request=FakeRequest(body), current_user=user, db=db))
 
 
 def test_有下載權限的人拿到簽章網址(no_network):
-    out = _create(AccessDb("photos_stream"), {"start_date": "2026-11-01", "end_date": "2026-11-30"})
+    out = _create("photos_stream", {"start_date": "2026-11-01", "end_date": "2026-11-30"})
     assert out["days"] == 30 and out["expires_in"] == 300
     assert out["url"].startswith("/cameras/public/photo-archive/zip?camera_id=7&start=2026-11-01&end=2026-11-30&uid=11&exp=")
     assert "&sig=" in out["url"]
@@ -218,21 +199,19 @@ def test_有下載權限的人拿到簽章網址(no_network):
 
 def test_僅串流權限的被分享者拿不到(no_network):
     with pytest.raises(HTTPException) as e:
-        _create(AccessDb("stream_only"), {"start_date": "2026-11-24", "end_date": "2026-11-24"})
+        _create("stream_only", {"start_date": "2026-11-24", "end_date": "2026-11-24"})
     assert e.value.status_code == 403
-    assert "photos.download" in e.value.detail
 
 
 def test_沒有這台相機權限的人拿不到(no_network):
     with pytest.raises(HTTPException) as e:
-        _create(AccessDb(None), {"start_date": "2026-11-24", "end_date": "2026-11-24"})
+        _create(None, {"start_date": "2026-11-24", "end_date": "2026-11-24"})
     assert e.value.status_code == 403
-    assert e.value.detail["code"] == "CAMERA_FORBIDDEN"
 
 
 def test_超過_31_天回_400(no_network):
     with pytest.raises(HTTPException) as e:
-        _create(AccessDb("full"), {"start_date": "2026-10-01", "end_date": "2026-11-30"})
+        _create("photos_stream", {"start_date": "2026-10-01", "end_date": "2026-11-30"})
     assert e.value.status_code == 400
     assert e.value.detail["code"] == "ARCHIVE_RANGE_TOO_LONG"
 
@@ -240,6 +219,6 @@ def test_超過_31_天回_400(no_network):
 def test_同時打包數已滿時取連結就回_429(no_network, monkeypatch):
     monkeypatch.setattr(public_mod, "_photo_archive_active", public_mod.PHOTO_ARCHIVE_MAX_CONCURRENT)
     with pytest.raises(HTTPException) as e:
-        _create(AccessDb("full"), {"start_date": "2026-11-24", "end_date": "2026-11-24"})
+        _create("photos_stream", {"start_date": "2026-11-24", "end_date": "2026-11-24"})
     assert e.value.status_code == 429
     assert e.value.detail["code"] == "ARCHIVE_BUSY"

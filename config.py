@@ -10,7 +10,7 @@ class Settings(BaseSettings):
 
     # CI build 蓋上的版本碼（YYYYMMDDHHMM）；未設時為 "dev"。供 /version 回傳給前端比對是否更新
     BUILD_VERSION: str = "dev"
-    PERMISSION_ENGINE: str = "legacy"  # 組織制權限模式的預設值；實際值以 permission_settings 表為準
+    PERMISSION_ENGINE: str = "legacy"  # 只供舊授權退場時判斷（permissions/retire.py）；現在只有組織制規則，沒有模式可切
 
     CAMERA_BACKEND_URL: str = "https://user.symotus.com/api"
 

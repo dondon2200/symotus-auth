@@ -1,4 +1,5 @@
-"""暫時防護（子專案 4A I1）：平台與二房東組織只能指派具備完整管理權限的職務。舊閘門改走 engine 後整檔移除。"""
+"""平台組織只能指派具備完整管理權限的職務：/admin/* 與計費後台只看 users.role，受限職務在那裡擋不住。
+二房東與客戶組織的閘門都走 permissions.engine，受限職務可以指派。"""
 from models import OrgJobRole, User
 from permissions import org_roles
 from permissions.catalog import ALL_ACTIONS
@@ -16,10 +17,27 @@ def test_platform_org_rejects_restricted_role(env):
     assert r.status_code == 400 and "完整管理權限" in r.json()["detail"]
 
 
-def test_reseller_org_rejects_installer(env):
-    c, h, rs = env["c"], env["hdr"], env["rs"]
+def test_reseller_org_accepts_installer_and_engine_limits_him(env):
+    from permissions.engine import can_org
+    c, h, rs, s = env["c"], env["hdr"], env["rs"], env["s"]
     r = c.post(f"/orgs/{rs.id}/members", headers=h(env["rmgr"]),
                json=_member_body("rs_inst", _role_id(env, rs, "技術安裝")))
+    assert r.status_code == 201, r.text
+    u = s.query(User).filter_by(username="rs_inst").one()
+    assert can_org(s, u, "pair").allowed
+    assert not can_org(s, u, "members").allowed
+
+
+def test_reseller_invite_with_restricted_role_ok(env):
+    c, h, rs = env["c"], env["hdr"], env["rs"]
+    r = c.post(f"/orgs/{rs.id}/invites", json={"job_role_id": _role_id(env, rs, "業務")}, headers=h(env["rmgr"]))
+    assert r.status_code == 201, r.text
+
+
+def test_platform_invite_with_restricted_role_rejected(env):
+    c, h, plat = env["c"], env["hdr"], env["plat"]
+    r = c.post(f"/orgs/{plat.id}/invites", json={"job_role_id": _role_id(env, plat, "業務")},
+               headers=h(env["admin"]))
     assert r.status_code == 400 and "完整管理權限" in r.json()["detail"]
 
 
@@ -40,24 +58,6 @@ def test_end_user_org_viewer_ok(env):
     assert r.status_code == 201, r.text
 
 
-def test_invite_with_restricted_role_rejected(env):
-    c, h, rs = env["c"], env["hdr"], env["rs"]
-    r = c.post(f"/orgs/{rs.id}/invites", json={"job_role_id": _role_id(env, rs, "業務")}, headers=h(env["rmgr"]))
-    assert r.status_code == 400 and "完整管理權限" in r.json()["detail"]
-
-
-def test_narrow_manager_role_with_members_rejected(env):
-    c, h, rs = env["c"], env["hdr"], env["rs"]
-    mgr = next(r for r in _roles(env, rs, "rmgr").json()["roles"] if r["name"] == "管理員")
-    new = c.post(f"/orgs/{rs.id}/job-roles", json={"name": "副管理員", "copy_from_id": mgr["id"]},
-                 headers=h(env["rmgr"])).json()
-    assert c.post(f"/orgs/{rs.id}/members", headers=h(env["rmgr"]),
-                  json=_member_body("rs_deputy2", new["id"])).status_code == 201
-    r = c.patch(f"/orgs/{rs.id}/job-roles/{new['id']}", json={"actions": ["view", "stream"]},
-                headers=h(env["rmgr"]))
-    assert r.status_code == 400 and "完整管理權限" in r.json()["detail"]
-
-
 def test_narrow_manager_role_without_members_ok(env):
     c, h, rs = env["c"], env["hdr"], env["rs"]
     mgr = next(r for r in _roles(env, rs, "rmgr").json()["roles"] if r["name"] == "管理員")
@@ -66,16 +66,6 @@ def test_narrow_manager_role_without_members_ok(env):
     r = c.patch(f"/orgs/{rs.id}/job-roles/{new['id']}", json={"actions": ["view", "stream"]},
                 headers=h(env["rmgr"]))
     assert r.status_code == 200
-
-
-def test_delete_move_to_restricted_role_rejected(env):
-    c, h, rs = env["c"], env["hdr"], env["rs"]
-    mgr = next(r for r in _roles(env, rs, "rmgr").json()["roles"] if r["name"] == "管理員")
-    new = c.post(f"/orgs/{rs.id}/job-roles", json={"name": "副管理員", "copy_from_id": mgr["id"]},
-                 headers=h(env["rmgr"])).json()
-    c.post(f"/orgs/{rs.id}/members", headers=h(env["rmgr"]), json=_member_body("rs_deputy3", new["id"]))
-    r = c.delete(f"/orgs/{rs.id}/job-roles/{new['id']}?move_to={_role_id(env, rs, '業務')}", headers=h(env["rmgr"]))
-    assert r.status_code == 400 and "完整管理權限" in r.json()["detail"]
 
 
 def test_is_assignable_tier_role_matches_assert():
@@ -93,5 +83,5 @@ def test_is_assignable_tier_role_matches_assert():
         assert org_roles.is_assignable_tier_role(s, admin, ra["admin.sysadmin"]) is True
         assert org_roles.is_assignable_tier_role(s, admin, ra["admin.sales"]) is False
         assert org_roles.is_assignable_tier_role(s, reseller, rr["reseller.manager"]) is True
-        assert org_roles.is_assignable_tier_role(s, reseller, rr["reseller.installer"]) is False
+        assert org_roles.is_assignable_tier_role(s, reseller, rr["reseller.installer"]) is True
         assert org_roles.is_assignable_tier_role(s, eu, re["end_user.viewer"]) is True

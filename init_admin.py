@@ -3,11 +3,12 @@
 用法: python init_admin.py
 """
 from database import SessionLocal
-from models import User, Base
-from database import engine
+from models import User
 from auth import hash_password
+from permissions.writes import ensure_org
+from services.schema import upgrade_to_head
 
-Base.metadata.create_all(bind=engine)
+upgrade_to_head()
 
 db = SessionLocal()
 existing = db.query(User).filter(User.role == "symotus_admin").first()
@@ -23,6 +24,8 @@ else:
         is_active=True,
     )
     db.add(admin)
+    db.flush()
+    ensure_org(db, admin)   # 沒有組織的帳號什麼都看不到
     db.commit()
     print("Admin created: symotus_admin / change-this-password")
     print("Please change the password immediately!")

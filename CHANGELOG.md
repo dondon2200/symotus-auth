@@ -6,6 +6,31 @@
 
 ## [Unreleased]
 
+### Security
+- Spark 回呼 `POST /jobs/gdrive/callback/{id}` 要帶簽章 ticket 或金鑰、`PUT /jobs/internal/{id}` 要帶 `CAMERA_SERVICE_KEY`，否則拒絕（2026-12-28）
+- 登入限流的用戶端 IP 改由代理鏈右邊往左判定，偽造 `X-Forwarded-For` 不再能取得新額度（`services/rate_limit.py`）
+- 相依套件升級，`pip-audit` 無已知弱點
+
+### Changed
+- **舊權限退場（組織制子專案 5）**：只剩組織制規則；`camera_access` 等舊表保留但不再使用。規格與部署前檢查見 symotus-frontend `docs/superpowers/specs/2026-12-02-org-permission-model-design.md`「子專案 5 實作紀錄」
+- schema 改由 Alembic 管理（`schema_migrations/`），取代 startup 的 `create_all`＋`ALTER`；升級失敗就不啟動
+- async 端點裡的資料庫查詢與密碼雜湊移到工作執行緒，慢查詢不再卡住其他人的請求；`tests/test_no_blocking_db_in_async.py` 把關
+- 照片、影片代理改成邊收邊送，傳輸期間不佔用資料庫連線
+- 暫停／結束訂閱時，先向 Camera Backend 查完序號才鎖資料列
+- CI 先跑測試（含真的 PostgreSQL），不過就不建映像
+- `routers/jobs.py`、`routers/cameras.py` 拆成 `gdrive`、`video_share`、`camera_media`、`camera_notify`、`camera_projects` 與對應的 services
+
+### Added
+- `camera_notify_prefs` 表與 `GET/PUT /admin/notify-prefs`
+
+### Removed
+- `/admin/camera-access*`、`/admin/camera-access-all`、`/admin/camera-access-by-user/*`、`/reseller/camera-access*`、`/reseller/cameras/*/access*`、`/reseller/managed-users`
+- `/admin/policies*`、`/admin/role-policies*`、`/admin/permissions/{engine,diffs,sync,visibility}`
+- `/admin/migrate/*`（改由 Alembic）、`POST /cameras/{id}/prepare-timelapse`（沒有呼叫者）
+
+### Fixed
+- `init_admin.py` 建立的第一個管理員沒有所屬組織，登入後看不到任何東西
+
 ### Added
 - **組織制權限子專案 4B-2：相機總覽與權限同步後端支援**（2026-12-11，`routers/orgs.py`、`routers/admin.py`）
   - `GET /camera-overview/{camera_id}/guests`：這台相機的訪客清單（分享連結取得者或無組織帳號），限平台成員

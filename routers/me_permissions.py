@@ -1,10 +1,9 @@
-"""GET /me/permissions：前端單一權限 hook 的資料來源（規格 §7.1）。三種模式都用新規則計算。"""
+"""GET /me/permissions：前端單一權限 hook 的資料來源（規格 §7.1）。"""
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
-import permissions.settings as perm_settings
 from auth import get_current_user
 from database import get_db
 from models import OrgJobRole, User
@@ -38,7 +37,7 @@ def my_permissions(camera_id: Optional[int] = Query(None), camera_ids: Optional[
     acts = (member_actions(db, current_user, org) or frozenset()) if has_org else frozenset()
     role = db.get(OrgJobRole, current_user.job_role_id) if has_org and current_user.job_role_id else None
     body = {
-        "engine_mode": perm_settings.get_engine_mode(),
+        "engine_mode": "new",   # 舊前端仍讀這個欄位；模式切換已移除
         "org": {"id": org.id, "tier": org.tier, "job_role": current_user.job_role,
                 "job_role_id": role.id if role else None,
                 "job_role_name": role.name if role else None} if has_org else None,

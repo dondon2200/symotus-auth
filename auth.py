@@ -1,12 +1,13 @@
 from datetime import datetime, timedelta
 from typing import Optional
-from jose import JWTError, jwt
+import jwt
+from jwt import PyJWTError
 from passlib.context import CryptContext
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from database import get_db
-from models import User, CameraAccess
+from models import User
 from schemas import TokenPayload
 from config import settings
 import secrets
@@ -35,30 +36,21 @@ def verify_password(plain: str, hashed: str) -> bool:
     return pwd_context.verify(plain, hashed)
 
 def create_access_token(user: User, db: Session) -> str:
-    """建立 JWT，end_user 把 camera_ids 寫進 token"""
-    camera_ids = None
-    tech_support_until = None
-
-    if user.role == "end_user":
-        accesses = db.query(CameraAccess).filter(CameraAccess.user_id == user.id).all()
-        camera_ids = [a.camera_id for a in accesses]
-
-    if user.role == "symotus_admin":
-        # 查有沒有有效的 tech support grant（針對此 admin）
-        # 此處簡化：admin token 不帶 camera_ids，由各 endpoint 查 DB
-        pass
+    """建立 JWT。end_user 帶目前看得到的 camera_ids（只給畫面用；權限每次都查資料庫）。"""
+    from permissions.scope import allowed_camera_ids   # 延後匯入，避免循環
+    camera_ids = allowed_camera_ids(db, user) if user.role == "end_user" else None
 
     payload = {
         "sub": str(user.id),
         "role": user.role,
         "reseller_id": user.reseller_id,
         "camera_ids": camera_ids,
-        "tech_support_until": tech_support_until,
+        "tech_support_until": None,
         # 前端用這個 claim 決定要不要顯示工程測試區塊（純畫面，不是權限）
         "engineering_mode": bool(user.engineering_mode),
         # 可讀取全部縮時影片（帳號旗標；後端 /jobs 讀路徑也認這個欄位，不是純畫面）
         "jobs_view_all": bool(user.jobs_view_all),
-        # 組織制權限（子專案 2）：前端之後用來決定畫面；子專案 3 之前後端閘門不讀這兩個 claim
+        # 組織與職務，給畫面用；權限判斷不讀 token 裡的值
         "org_id": user.org_id,
         "job_role": user.job_role,
         "exp": datetime.utcnow() + timedelta(minutes=settings.JWT_EXPIRE_MINUTES),
@@ -78,7 +70,7 @@ def decode_token(token: str) -> TokenPayload:
             camera_ids=payload.get("camera_ids"),
             tech_support_until=payload.get("tech_support_until"),
         )
-    except JWTError:
+    except PyJWTError:
         raise HTTPException(status_code=401, detail="Invalid token")
 
 
@@ -156,6 +148,31 @@ def decode_video_ticket(token: str) -> Optional[tuple[int, int]]:
         return int(payload["sub"]), int(payload["job"])
     except Exception:
         return None
+
+
+def create_gdrive_callback_ticket(job_id: int) -> str:
+    """放進 Spark callback_url 的簽章 ticket：證明回呼者拿到的是我們送件時給的網址。
+
+    綁定單一任務；14 天有效，涵蓋排隊與長時間處理。過期只是少了即時補強，狀態仍由輪詢取得。
+    """
+    payload = {
+        "sub": str(job_id),
+        "purpose": "gdrive_callback",
+        "exp": datetime.utcnow() + timedelta(days=14),
+    }
+    return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
+
+
+def decode_gdrive_callback_ticket(token: str) -> Optional[int]:
+    """驗證回呼 ticket，回傳 job_id；無效／過期／用途不符回 None。"""
+    try:
+        payload = jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
+        if payload.get("purpose") != "gdrive_callback":
+            return None
+        return int(payload["sub"])
+    except Exception:
+        return None
+
 
 def create_video_share_ticket(kind: str, job_key: str, days: int) -> tuple[str, datetime]:
     """公開分享縮時影片的簽章 ticket：任何人持連結可看、可下載，到期即失效。

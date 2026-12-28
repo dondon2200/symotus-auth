@@ -5,64 +5,40 @@
 - 若已有 reseller_id，則不覆寫（保留現有從屬）
 """
 import pytest
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
 
-from models import RolePolicy, Base, User, CameraInvitation, CameraAccess, AuditLog, FeaturePolicy
-from policies import invalidate_cache
+from permissions.writes import active_guest_grant, ensure_org
 from routers.invitations import CreateInvitationBody, create_invitation, accept_invitation
+from tests.perm_helpers import add_user, customer_camera, join_platform, make_factory, own_camera
 
 
 @pytest.fixture()
 def db():
-    engine = create_engine("sqlite://")
-    Base.metadata.create_all(engine, tables=[
-        User.__table__, CameraInvitation.__table__, CameraAccess.__table__,
-        AuditLog.__table__, FeaturePolicy.__table__, RolePolicy.__table__,
-    ])
-    invalidate_cache()
-    s = sessionmaker(bind=engine)()
+    s = make_factory()()
     yield s
     s.close()
-    invalidate_cache()
 
 
 @pytest.fixture()
 def reseller_r1(db):
-    """第一個 reseller，ID=1"""
-    u = User(id=1, username="reseller_r1", email="r1@x.com", role="reseller")
-    db.add(u)
-    db.commit()
+    u = add_user(db, 1, "reseller"); ensure_org(db, u); db.commit()
     return u
 
 
 @pytest.fixture()
 def reseller_r2(db):
-    """第二個 reseller，ID=2"""
-    u = User(id=2, username="reseller_r2", email="r2@x.com", role="reseller")
-    db.add(u)
-    db.commit()
+    u = add_user(db, 2, "reseller"); ensure_org(db, u); db.commit()
     return u
 
 
 @pytest.fixture()
 def end_user_with_reseller(db, reseller_r1):
-    """end_user 已有 reseller_id，指向 R1"""
-    u = User(id=10, username="user_with_r1", email="user_with_r1@x.com",
-             role="end_user", reseller_id=reseller_r1.id)
-    db.add(u)
-    db.commit()
+    u = add_user(db, 10, reseller_id=reseller_r1.id); ensure_org(db, u); db.commit()
     return u
 
 
 @pytest.fixture()
 def end_user_without_reseller(db):
-    """end_user 沒有 reseller_id（為 None）"""
-    u = User(id=20, username="user_no_reseller", email="user_no_reseller@x.com",
-             role="end_user", reseller_id=None)
-    db.add(u)
-    db.commit()
-    return u
+    return add_user(db, 20)
 
 
 def _create_invitation(db, inviter, camera_id=7, level="photos_stream", invitee_email=None):
@@ -74,12 +50,8 @@ def _create_invitation(db, inviter, camera_id=7, level="photos_stream", invitee_
         camera_id=camera_id, camera_name=f"cam{camera_id}",
         permission_level=level, **kw
     )
-    # 子專案 1：發連結者須持有此相機；測試情境是「自己配對的相機」，沒有授權列就補一筆自我授權
-    if inviter.role != "symotus_admin" and not db.query(CameraAccess).filter_by(
-            camera_id=camera_id, user_id=inviter.id).first():
-        db.add(CameraAccess(camera_id=camera_id, user_id=inviter.id, granted_by=inviter.id,
-                            permission_level="full", invitation_id=0))
-        db.commit()
+    if inviter.role == "reseller":
+        own_camera(db, camera_id, inviter)          # 發連結的人要負責這台相機
     return create_invitation(body, db=db, current_user=inviter)
 
 
@@ -105,12 +77,8 @@ def test_accept_invitation_does_not_overwrite_existing_reseller_id(
     assert end_user_with_reseller.reseller_id == reseller_r1.id, \
         f"Expected reseller_id to remain {reseller_r1.id}, but got {end_user_with_reseller.reseller_id}"
 
-    # 驗證：camera_access 正確建立
-    acc = db.query(CameraAccess).filter_by(
-        user_id=end_user_with_reseller.id, camera_id=7
-    ).one()
-    assert acc.permission_level == "photos_stream"
-    assert acc.granted_by == reseller_r2.id  # 分享者正確
+    # 邀請確實被接受
+    assert active_guest_grant(db, 7, end_user_with_reseller.id).level == "photos_stream"
 
 
 def test_accept_invitation_fills_empty_reseller_id(
@@ -135,12 +103,8 @@ def test_accept_invitation_fills_empty_reseller_id(
     assert end_user_without_reseller.reseller_id == reseller_r1.id, \
         f"Expected reseller_id to be filled with {reseller_r1.id}, but got {end_user_without_reseller.reseller_id}"
 
-    # 驗證：camera_access 正確建立
-    acc = db.query(CameraAccess).filter_by(
-        user_id=end_user_without_reseller.id, camera_id=8
-    ).one()
-    assert acc.permission_level == "photos_stream"
-    assert acc.granted_by == reseller_r1.id
+    # 邀請確實被接受
+    assert active_guest_grant(db, 8, end_user_without_reseller.id).level == "photos_stream"
 
 
 def test_accept_invitation_respects_admin_inviter_for_reseller_fill(
@@ -150,9 +114,7 @@ def test_accept_invitation_respects_admin_inviter_for_reseller_fill(
     reseller_id=None 的 end_user 接受 symotus_admin 發出的邀請，
     reseller_id 也應回填為該 admin 的 ID（admin 也滿足 inviter.role 條件）。
     """
-    admin = User(id=30, username="admin", email="admin@x.com", role="symotus_admin")
-    db.add(admin)
-    db.commit()
+    admin = add_user(db, 30, "symotus_admin"); join_platform(db, admin)
 
     # 驗證初始狀態
     db.refresh(end_user_without_reseller)
@@ -169,51 +131,19 @@ def test_accept_invitation_respects_admin_inviter_for_reseller_fill(
     assert end_user_without_reseller.reseller_id == admin.id, \
         f"Expected reseller_id to be filled with {admin.id}, but got {end_user_without_reseller.reseller_id}"
 
-    # 驗證：camera_access 正確建立（佐證邀請確實被接受）
-    acc = db.query(CameraAccess).filter_by(
-        user_id=end_user_without_reseller.id, camera_id=9
-    ).one()
-    assert acc.permission_level == "stream_only"
-    assert acc.granted_by == admin.id
+    # 邀請確實被接受
+    assert active_guest_grant(db, 9, end_user_without_reseller.id).level == "stream_only"
 
 
-def test_accept_invitation_no_fill_if_inviter_is_end_user(db):
-    """
-    end_user A（無 reseller_id）接受 end_user B 的邀請，
-    reseller_id 不應被回填（邀請者不是 reseller/admin）。
-
-    在此測試中，reseller_r 先給 user_b 分享（full），user_b 再轉分享給 user_a。
-    user_a 接受後，reseller_id 不應回填（因為邀請者 user_b 不是 reseller/admin）。
-    """
-    reseller_r = User(id=31, username="reseller_r", email="r@x.com", role="reseller")
-    user_a = User(id=40, username="user_a", email="user_a@x.com",
-                  role="end_user", reseller_id=None)
-    user_b = User(id=41, username="user_b", email="user_b@x.com",
-                  role="end_user", reseller_id=None)
-
-    db.add(reseller_r)
-    db.add(user_a)
-    db.add(user_b)
-    db.commit()
-
-    # Step 1: reseller_r 給 user_b 分享（full access）
-    inv_for_b = _create_invitation(db, reseller_r, camera_id=10, level="full", invitee_email=user_b.email)
-    accept_invitation(inv_for_b["token"], db=db, current_user=user_b)
-
-    # Step 2: user_b 基於上述 full grant 再分享給 user_a
+def test_accept_invitation_no_fill_if_inviter_is_end_user(db, reseller_r1):
+    """客戶組織再分享出去：接受的人不會因此掛到任何人旗下，也不會有自己的組織。"""
+    own_camera(db, 10, reseller_r1)
+    user_b = add_user(db, 41); customer_camera(db, 10, user_b, "full", reseller=reseller_r1)
+    user_a = add_user(db, 40)
     inv = _create_invitation(db, user_b, camera_id=10, level="stream_only")
-
-    # Step 3: user_a 接受 user_b 的邀請
     accept_invitation(inv["token"], db=db, current_user=user_a)
-
-    # 驗證：user_a 的 reseller_id 仍為 None（未被回填，因為邀請者 user_b 是 end_user）
     db.refresh(user_a)
-    assert user_a.reseller_id is None, \
-        f"Expected reseller_id to remain None (inviter is end_user), but got {user_a.reseller_id}"
+    assert user_a.reseller_id is None and user_a.org_id is None
+    assert active_guest_grant(db, 10, user_a.id).level == "stream_only"
 
-    # 驗證：camera_access 正確建立（佐證邀請確實被接受）
-    acc = db.query(CameraAccess).filter_by(
-        user_id=user_a.id, camera_id=10
-    ).one()
-    assert acc.permission_level == "stream_only"
-    assert acc.granted_by == user_b.id
+

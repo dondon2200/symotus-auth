@@ -1,53 +1,32 @@
-"""Task 4：timer-status / projects 靜默降級補 admin fallback，並依 allowed_ids 過濾；
-DELETE project 補 project 歸屬檢查。
+"""timer-status／projects 用平台 token 取全量，回應前必須依可見範圍過濾，否則會洩漏別家的相機與專案；
+DELETE project 要檢查專案歸屬。
 
-背景：這兩個 GET 端點原本「無自有 token 就直接回空」（reseller 沒有 camera_email 時
-永遠看不到 timer 倒數、看不到 project 清單）。改為無自有 token 時退回 admin token，
-但 admin token 能看到全部 CB 資料，因此回應前必須依 allowed_ids（camera_access）過濾，
-否則會洩漏其他 reseller 的相機/project。
-
-CB 的 `GET /api/projects`（ProjectResponse）不含相機清單，過濾/歸屬判斷改用
-`GET /api/cameras` 每台相機的 `project_id` 欄位反查 project→camera 對應
-（`_admin_camera_project_map`）。
+Camera Backend 的 GET /api/projects 不含相機清單，過濾與歸屬判斷用 GET /api/cameras
+每台相機的 project_id 反查（_admin_camera_project_map）。
 """
 import asyncio
 import json
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
 
-from models import Base, User, CameraAccess, RolePolicy
-import routers.cameras as cameras_mod
-from routers.cameras import get_timer_status, list_projects, delete_project
+from routers.camera_projects import create_project, delete_project, get_timer_status, list_projects
+from services import camera_backend
+from tests.perm_helpers import add_user, guest_camera, join_platform, make_factory, own_camera
 
-
-# ── db fixture：獨立 in-memory sqlite ───────────────────────────────────────────
 
 @pytest.fixture()
 def db():
-    engine = create_engine("sqlite://")
-    Base.metadata.create_all(engine, tables=[User.__table__, CameraAccess.__table__, RolePolicy.__table__])
-    s = sessionmaker(bind=engine)()
+    s = make_factory()()
     yield s
     s.close()
 
 
-def _user(db, id, role, camera_email=None, camera_user_id=None):
-    u = User(id=id, username=f"u{id}", email=f"u{id}@x.com", role=role,
-             camera_email=camera_email, camera_user_id=camera_user_id)
-    db.add(u)
-    db.commit()
+def _user(db, id, role, **kw):
+    u = add_user(db, id, role, **kw)
+    if role == "symotus_admin":
+        join_platform(db, u)
     return u
-
-
-def _grant(db, camera_id, user_id, level="full"):
-    g = CameraAccess(camera_id=camera_id, user_id=user_id, granted_by=user_id,
-                      permission_level=level, invitation_id=0)
-    db.add(g)
-    db.commit()
-    return g
 
 
 # ── fake httpx ───────────────────────────────────────────────────────────────
@@ -96,7 +75,7 @@ class FakeAsyncClient:
     """依 URL 分流回應；delete_status 供 DELETE 測試調整。"""
     delete_status = 200
     delete_calls: list = []
-    post_payloads: list = []
+    token_uids: list = []
 
     def __init__(self, *a, **k):
         pass
@@ -120,32 +99,29 @@ class FakeAsyncClient:
         FakeAsyncClient.delete_calls.append(url)
         return FakeResp(FakeAsyncClient.delete_status, {"success": True})
 
-    async def post(self, url, headers=None, json=None):
-        # _get_admin_camera_token 用真正的實作（本檔未 monkeypatch），會經這裡打
-        # /internal/auth/token；記下 payload 供斷言 project DELETE fallback 的 user_id。
-        FakeAsyncClient.post_payloads.append(json)
-        return FakeResp(200, {"access_token": "admin-token"})
+    async def post(self, url, headers=None, content=None):
+        return FakeResp(201, {"id": 3})
 
 
 @pytest.fixture(autouse=True)
 def patch_httpx(monkeypatch):
-    monkeypatch.setattr(cameras_mod.httpx, "AsyncClient", FakeAsyncClient)
+    monkeypatch.setattr(camera_backend.httpx, "AsyncClient", FakeAsyncClient)
     FakeAsyncClient.delete_status = 200
     FakeAsyncClient.delete_calls = []
-    FakeAsyncClient.post_payloads = []
 
     async def fake_token(user):
-        # 模擬「沒有自有 camera_email 就沒有自己的 CB token」
-        return "user-token" if user and user.camera_email else ""
-    monkeypatch.setattr(cameras_mod, "get_camera_backend_token", fake_token)
+        FakeAsyncClient.token_uids.append(user.camera_user_id)
+        return "platform"
+    monkeypatch.setattr(camera_backend, "get_camera_backend_token", fake_token)
+    FakeAsyncClient.token_uids = []
     yield
 
 
 # ── timer-status ────────────────────────────────────────────────────────────
 
-def test_timer_status_reseller_no_token_falls_back_and_filters(db):
+def test_timer_status_reseller_sees_own_only(db):
     reseller = _user(db, 10, "reseller")
-    _grant(db, camera_id=7, user_id=reseller.id)
+    own_camera(db, 7, reseller)
     result = asyncio.run(get_timer_status(current_user=reseller, db=db))
     ids = {c["camera_id"] for c in result["cameras"]}
     assert ids == {7}
@@ -162,9 +138,9 @@ def test_timer_status_admin_not_filtered(db):
 
 # ── projects list ────────────────────────────────────────────────────────────
 
-def test_projects_list_reseller_no_token_falls_back_and_filters(db):
+def test_projects_list_reseller_sees_own_only(db):
     reseller = _user(db, 11, "reseller")
-    _grant(db, camera_id=7, user_id=reseller.id)  # 相機 7 屬 project 1
+    own_camera(db, 7, reseller)  # 相機 7 屬 project 1
     result = asyncio.run(list_projects(current_user=reseller, db=db))
     ids = {p["id"] for p in result["projects"]}
     assert ids == {1}
@@ -182,7 +158,7 @@ def test_projects_list_admin_not_filtered(db):
 
 def test_delete_project_reseller_without_camera_in_project_403(db):
     reseller = _user(db, 12, "reseller")
-    _grant(db, camera_id=7, user_id=reseller.id)  # 只有 project 1 的相機
+    own_camera(db, 7, reseller)  # 只有 project 1 的相機
     with pytest.raises(HTTPException) as e:
         asyncio.run(delete_project(2, current_user=reseller, db=db))  # 嘗試刪 project 2
     assert e.value.status_code == 403
@@ -191,7 +167,7 @@ def test_delete_project_reseller_without_camera_in_project_403(db):
 
 def test_delete_project_reseller_with_camera_in_project_succeeds(db):
     reseller = _user(db, 13, "reseller")
-    _grant(db, camera_id=99, user_id=reseller.id)  # project 2 的相機
+    own_camera(db, 99, reseller)  # project 2 的相機
     result = asyncio.run(delete_project(2, current_user=reseller, db=db))
     assert result.status_code == 200
     assert FakeAsyncClient.delete_calls  # 有打到 CB
@@ -210,43 +186,57 @@ def test_delete_project_admin_unaffected(db):
     assert result.status_code == 200
 
 
-def test_delete_project_fallback_uses_real_camera_user_id(db):
-    """camera-delete-backend-500 雷區：project DELETE 的 admin fallback 是寫入操作，
+def test_delete_project_uses_real_camera_user_id(db):
+    """camera-delete-backend-500 雷區：project DELETE 是寫入操作，
     不可用假造 user_id=0 的 token；必須查 admin@timelapse.com 的真實 camera_user_id。"""
     reseller = _user(db, 15, "reseller")
-    _grant(db, camera_id=99, user_id=reseller.id)  # project 2 的相機
+    own_camera(db, 99, reseller)  # project 2 的相機
     _user(db, 4, "symotus_admin", camera_email="admin@timelapse.com", camera_user_id=7)
 
     result = asyncio.run(delete_project(2, current_user=reseller, db=db))
     assert result.status_code == 200
-    # 最後一次 /internal/auth/token 呼叫（實際打去做 DELETE 的那顆 token）帶真實 user_id，
-    # 而非讀取歸屬用的 user_id=0
-    assert FakeAsyncClient.post_payloads[-1]["user_id"] == 7
+    assert FakeAsyncClient.token_uids[-1] == 7
 
 
-def test_delete_project_fallback_defaults_to_one_without_seeded_row(db):
+def test_delete_project_defaults_to_one_without_seeded_row(db):
     """DB 裡找不到 admin@timelapse.com（或其 camera_user_id 未設）時 fallback 到 1，
     仍不可退回 0。"""
     reseller = _user(db, 16, "reseller")
-    _grant(db, camera_id=99, user_id=reseller.id)
+    own_camera(db, 99, reseller)
     # 刻意不建立 admin@timelapse.com 這筆 User
 
     result = asyncio.run(delete_project(2, current_user=reseller, db=db))
     assert result.status_code == 200
-    assert FakeAsyncClient.post_payloads[-1]["user_id"] == 1
+    assert FakeAsyncClient.token_uids[-1] == 1
 
 
 # ── 邊角：allowed_ids=[]（reseller 無任何 grant）───────────────────────────────
 
 def test_timer_status_reseller_no_grants_returns_empty(db):
-    reseller = _user(db, 17, "reseller")  # 無任何 CameraAccess
+    reseller = _user(db, 17, "reseller")
     result = asyncio.run(get_timer_status(current_user=reseller, db=db))
     assert result["cameras"] == []
     assert result["total"] == 0
 
 
 def test_projects_list_reseller_no_grants_returns_empty(db):
-    reseller = _user(db, 18, "reseller")  # 無任何 CameraAccess
+    reseller = _user(db, 18, "reseller")
     result = asyncio.run(list_projects(current_user=reseller, db=db))
     assert result["projects"] == []
     assert result["total"] == 0
+
+
+class _Req:
+    async def body(self):
+        return b"{}"
+
+
+def test_project_create_and_delete_need_settings_on_some_camera(db):
+    """只能看的人不能建立或刪除專案。"""
+    guest = _user(db, 20, "end_user"); guest_camera(db, 7, guest)
+    for coro in (create_project(_Req(), current_user=guest, db=db), delete_project(1, current_user=guest, db=db)):
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(coro)
+        assert e.value.status_code == 403
+    reseller = _user(db, 21, "reseller"); own_camera(db, 7, reseller)
+    assert asyncio.run(create_project(_Req(), current_user=reseller, db=db)).status_code == 201

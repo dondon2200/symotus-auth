@@ -6,14 +6,16 @@ import httpx
 import json as _json
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from database import get_db
 from models import User, CameraInvitation
-from routers.cameras import get_camera_backend_token, _get_admin_camera_token, CAMERA_BACKEND_URL
+from services.camera_backend import get_camera_backend_token, _get_admin_camera_token, CAMERA_BACKEND_URL
 from share_guard import shareable_level
 from services.billing_v2 import locked_camera_ids
+from services.image_proxy import stream_image
 from permissions.scope import nas_path_is_safe
 
 import hmac as _hmac, hashlib as _hashlib, time as _time
@@ -94,26 +96,30 @@ def _live_frame_sig(camera_id: int, exp: int) -> str:
 
 async def _get_public_cam(token: str, db: Session):
     """共用：驗證公開 token，回傳 (invitation, camera_backend_token)"""
-    inv = db.query(CameraInvitation).filter(
-        CameraInvitation.token == token,
-        CameraInvitation.is_public == True,
-    ).first()
-    # 已撤銷的連結：撤銷只改 status 不刪列，修補前這裡沒檢查 → 撤銷後公開頁照樣能看
-    if not inv or inv.status == "revoked":
-        raise HTTPException(404, "連結無效")
-    if inv.expires_at and inv.expires_at < datetime.utcnow():
-        raise HTTPException(410, "連結已過期")
-    # 計費 v2：公開連結的訪客等同 end_user，鎖定相機一律擋（spec §8.2）
-    if inv.camera_id in locked_camera_ids(db):
-        raise HTTPException(403, detail={"code": "CAMERA_LOCKED", "message": "此相機服務已停用"})
+    def load():
+        inv = db.query(CameraInvitation).filter(
+            CameraInvitation.token == token,
+            CameraInvitation.is_public == True,
+        ).first()
+        # 已撤銷的連結：撤銷只改 status 不刪列，修補前這裡沒檢查 → 撤銷後公開頁照樣能看
+        if not inv or inv.status == "revoked":
+            raise HTTPException(404, "連結無效")
+        if inv.expires_at and inv.expires_at < datetime.utcnow():
+            raise HTTPException(410, "連結已過期")
+        # 計費 v2：公開連結的訪客等同 end_user，鎖定相機一律擋（spec §8.2）
+        if inv.camera_id in locked_camera_ids(db):
+            raise HTTPException(403, detail={"code": "CAMERA_LOCKED", "message": "此相機服務已停用"})
 
-    granter = db.query(User).filter(User.id == inv.inviter_id).first()
-    if not granter:
-        raise HTTPException(500, "找不到分享者")
-    # 子專案 1：下面一律用 admin token 取圖，所以分享者本人必須仍有這台相機的分享資格，
-    # 否則對任意 camera_id 建出的公開連結會讓匿名者看到別人的相機。對外一律回「連結無效」。
-    if shareable_level(db, granter, inv.camera_id) is None:
-        raise HTTPException(404, "連結無效")
+        granter = db.query(User).filter(User.id == inv.inviter_id).first()
+        if not granter:
+            raise HTTPException(500, "找不到分享者")
+        # 子專案 1：下面一律用 admin token 取圖，所以分享者本人必須仍有這台相機的分享資格，
+        # 否則對任意 camera_id 建出的公開連結會讓匿名者看到別人的相機。對外一律回「連結無效」。
+        if shareable_level(db, granter, inv.camera_id) is None:
+            raise HTTPException(404, "連結無效")
+        return inv, granter
+
+    inv, granter = await run_in_threadpool(load)
 
     # NAS 相簿根目錄由 Camera Backend 依「呼叫者帳號的 NAS home」決定，不看 camera_id：
     # 用分享者 token 會拿到該帳號的雜項資料夾（例：james → /homes/james/ipcam），
@@ -159,7 +165,7 @@ async def get_public_nas_images(token: str, request: Request, db: Session = Depe
     """公開相簿/縮時預覽列表：走與登入版相同的列表核心（serial 解析＋日期資料夾掃描）。
     camera_id 一律強制取自邀請（client 不可指定其他相機）；僅放行分頁與日期區間參數。
     緣由：nas/image（單數）不支援目錄列表，舊版以 timesnap.serial 拼路徑的做法從未生效。"""
-    from routers.cameras import list_nas_images_backend
+    from routers.camera_media import list_nas_images_backend
     inv, cam_token = await _get_public_cam(token, db)
     params = {"camera_id": str(inv.camera_id)}
     for k in ("limit", "offset", "start_time", "end_time"):
@@ -221,7 +227,7 @@ async def _listing_base_path(camera_id: int, cam_token: str) -> str:
     hit = _base_path_cache.get(camera_id)
     if hit and hit[1] > now:
         return hit[0]
-    from routers.cameras import list_nas_images_backend
+    from routers.camera_media import list_nas_images_backend
     try:
         data = _json_of(await list_nas_images_backend(cam_token, str(camera_id), {"limit": "1"}))
         base = ((data.get("debug") or {}).get("folder_path") or "").rstrip("/")
@@ -280,19 +286,13 @@ async def get_public_nas_image(token: str, request: Request, db: Session = Depen
     if limit is not None:
         params["limit"] = limit
 
-    async with httpx.AsyncClient(timeout=30) as client:
-        resp = await client.get(
-            f"{CAMERA_BACKEND_URL}/api/camera/nas/image",
-            headers={"Authorization": f"Bearer {cam_token}"},
-            params=params,
-        )
+    await run_in_threadpool(db.close)   # 傳圖期間不佔用資料庫連線
+    resp = await stream_image(f"{CAMERA_BACKEND_URL}/api/camera/nas/image",
+                              headers={"Authorization": f"Bearer {cam_token}"}, params=params)
     if resp.status_code != 200:
+        await resp.background()
         raise HTTPException(resp.status_code, "圖片無法取得")
-
-    return StreamingResponse(
-        iter([resp.content]),
-        media_type=resp.headers.get("content-type", "image/jpeg"),
-    )
+    return resp
 
 import secrets as _secrets
 import asyncio as _asyncio
@@ -355,9 +355,8 @@ async def download_photo_archive(
 ):
     """串流回傳照片壓縮檔（不壓縮、邊抓邊送）。"""
     global _photo_archive_active
-    from routers.cameras import (
-        camera_serial_for_archive, get_allowed_camera_ids, resolve_nas_token,
-    )
+    from routers.camera_media import camera_serial_for_archive, resolve_nas_token
+    from services.camera_backend import get_allowed_camera_ids
     from services.billing_v2 import assert_camera_unlocked
     from services.photo_archive import ArchiveRangeError, parse_range, stream_zip
 
@@ -369,13 +368,17 @@ async def download_photo_archive(
     except ArchiveRangeError as e:
         raise HTTPException(400, detail={"code": e.code, "message": e.message})
 
-    user = db.query(User).filter(User.id == uid).first()
-    if not user or not user.is_active:
-        raise HTTPException(403, detail={"code": "ARCHIVE_LINK_EXPIRED", "message": "下載連結無效或已過期，請回到頁面重新下載"})
-    allowed_ids = get_allowed_camera_ids(user, db)
-    if allowed_ids is not None and camera_id not in allowed_ids:
-        raise HTTPException(403, detail={"code": "CAMERA_FORBIDDEN", "message": "無此相機的存取權限"})
-    assert_camera_unlocked(db, user, camera_id)
+    def load_user():
+        user = db.query(User).filter(User.id == uid).first()
+        if not user or not user.is_active:
+            raise HTTPException(403, detail={"code": "ARCHIVE_LINK_EXPIRED", "message": "下載連結無效或已過期，請回到頁面重新下載"})
+        allowed_ids = get_allowed_camera_ids(user, db)
+        if allowed_ids is not None and camera_id not in allowed_ids:
+            raise HTTPException(403, detail={"code": "CAMERA_FORBIDDEN", "message": "無此相機的存取權限"})
+        assert_camera_unlocked(db, user, camera_id)
+        return user
+
+    user = await run_in_threadpool(load_user)
 
     cam_token = await resolve_nas_token(db, user, camera_id, "photos.download")
     serial = await camera_serial_for_archive(cam_token, camera_id)
@@ -433,6 +436,7 @@ async def download_photo_archive(
             _photo_archive_active -= 1
             await client.aclose()
 
+    await run_in_threadpool(db.close)   # 打包可能要幾分鐘，期間不佔用資料庫連線
     filename = f"photos_{serial}_{days[0]}_{days[-1]}.zip" if days[0] != days[-1] else f"photos_{serial}_{days[0]}.zip"
     return StreamingResponse(
         body(), media_type="application/zip",
@@ -452,7 +456,7 @@ async def live_camera_frame(camera_id: int, exp: int = 0, sig: str = "", db: Ses
     if not sig or exp < int(_time.time()) or not _hmac.compare_digest(sig, _live_frame_sig(camera_id, exp)):
         raise HTTPException(403, "連結無效或已過期")
     # 計費 v2：簽章網址不帶身分，鎖定期間一律擋（含鎖定前已簽發、30 分鐘內未過期的網址）
-    if camera_id in locked_camera_ids(db):
+    if camera_id in await run_in_threadpool(locked_camera_ids, db):
         raise HTTPException(403, detail={"code": "CAMERA_LOCKED", "message": "此相機服務已停用"})
     # 查 camera ip 推導 stream name
     import httpx as _httpx

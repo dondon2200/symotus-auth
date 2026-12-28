@@ -12,6 +12,7 @@ from urllib.parse import urlencode
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy.orm import Session
 
@@ -209,7 +210,7 @@ async def line_bind_callback(code: str = "", state: str = "", error: str = "",
     """LINE 授權導回點。只做綁定，不發登入 token。"""
     if error or not code:
         return _page("綁定未完成", "你在 LINE 授權頁取消了綁定。回到網頁即可重新開始。")
-    row = _load_session(db, state)
+    row = await run_in_threadpool(_load_session, db, state)
     if row is None:
         return _page("連結已失效", "這個綁定連結已過期或已使用過，請回到網頁「個人設定」重新產生。")
 
@@ -221,35 +222,43 @@ async def line_bind_callback(code: str = "", state: str = "", error: str = "",
     if not line_user_id:
         return _page("綁定失敗", "無法驗證 LINE 身分，請稍後再試一次。")
 
-    row.used_at = datetime.utcnow()
-    user = row.user
-    others = [a.line_user_id for a in user.line_accounts
-              if a.line_user_id != line_user_id]
+    def bind():
+        row.used_at = datetime.utcnow()
+        user = row.user
+        username = user.username
+        others = [a.line_user_id for a in user.line_accounts
+                  if a.line_user_id != line_user_id]
 
-    # 同一支 LINE 的其他綁定退為非作用中（AI 助理的「作用中帳號」語意，通知不看此欄位）。
-    # 必須在判斷 existing 之前做：否則冪等路徑只把本列設 True，舊帳號那列仍是 True，
-    # line_webhook._resolve_user 取 id 最小的作用中列 → 使用者剛綁定 B 卻仍以 A 身分操作。
-    # 順序比照 routers/line_webhook.py 綁定碼流程。
-    db.query(UserLineAccount).filter(
-        UserLineAccount.line_user_id == line_user_id).update({"is_active": False})
+        # 同一支 LINE 的其他綁定退為非作用中（AI 助理的「作用中帳號」語意，通知不看此欄位）。
+        # 必須在判斷 existing 之前做：否則冪等路徑只把本列設 True，舊帳號那列仍是 True，
+        # line_webhook._resolve_user 取 id 最小的作用中列 → 使用者剛綁定 B 卻仍以 A 身分操作。
+        # 順序比照 routers/line_webhook.py 綁定碼流程。
+        db.query(UserLineAccount).filter(
+            UserLineAccount.line_user_id == line_user_id).update({"is_active": False})
 
-    existing = db.query(UserLineAccount).filter_by(
-        user_id=user.id, line_user_id=line_user_id).first()
-    if existing:
-        existing.is_active = True
+        existing = db.query(UserLineAccount).filter_by(
+            user_id=user.id, line_user_id=line_user_id).first()
+        if existing:
+            existing.is_active = True
+            db.commit()
+            _clear_history(line_user_id)   # 作用中帳號變了，AI 對話歷史不能沿用舊帳號的
+            return username, others, True
+
+        db.add(UserLineAccount(
+            user_id=user.id, line_user_id=line_user_id,
+            display_name=(claims or {}).get("name"),
+            picture_url=(claims or {}).get("picture"),
+            is_active=True))
+        log_action(db, user, "self_link_line", "user", user.id, "line_id")
         db.commit()
         _clear_history(line_user_id)   # 作用中帳號變了，AI 對話歷史不能沿用舊帳號的
-        return _page("已經綁定過了",
-                     f"這支 LINE 已經綁在帳號 {user.username}，不需要重複綁定。可以關閉此頁。")
+        return username, others, False
 
-    db.add(UserLineAccount(
-        user_id=user.id, line_user_id=line_user_id,
-        display_name=(claims or {}).get("name"),
-        picture_url=(claims or {}).get("picture"),
-        is_active=True))
-    log_action(db, user, "self_link_line", "user", user.id, "line_id")
-    db.commit()
-    _clear_history(line_user_id)   # 作用中帳號變了，AI 對話歷史不能沿用舊帳號的
+    username, others, already = await run_in_threadpool(bind)
+
+    if already:
+        return _page("已經綁定過了",
+                     f"這支 LINE 已經綁在帳號 {username}，不需要重複綁定。可以關閉此頁。")
 
     oa = settings.LINE_OA_BASIC_ID or ""
     add_friend = _ADD_FRIEND_BUTTON.format(oa=oa) if oa else ""
@@ -259,7 +268,7 @@ async def line_bind_callback(code: str = "", state: str = "", error: str = "",
     # 都要通知——這是共用帳號的安全知會，不該因為對方沒加好友就消失。
     display = (claims or {}).get("name") or "一位成員"
     for other in others:
-        await _safe_push(other, f"提醒：{display} 剛剛綁定了帳號 {user.username} 的 LINE 通知。")
+        await _safe_push(other, f"提醒：{display} 剛剛綁定了帳號 {username} 的 LINE 通知。")
 
     if is_friend is False:      # 明確不是好友，才擋下來提醒；不論之後推播是否送達都不受影響
         return _page("還差一步",
@@ -269,20 +278,20 @@ async def line_bind_callback(code: str = "", state: str = "", error: str = "",
     # True 或 None 都先照成功走，實際是否送達交給 delivered 判斷。None＝查不到好友狀態
     # （多半是 Login channel 未連結官方帳號），此時推播可能靜默失敗，故用 delivered 把關。
     delivered = await _safe_push(line_user_id,
-        f"✅ 綁定成功！目前作用帳號：{user.username}\n"
+        f"✅ 綁定成功！目前作用帳號：{username}\n"
         f"AI 助理已可直接使用；相機開機通知還需到網頁「通知設定」逐台開啟訂閱。")
 
     if not delivered:
         return _page("已綁定，但通知目前送不出去",
-                     f"帳號 {user.username} 已經綁定這支 LINE，但我們剛才送出的訊息被 LINE 拒收了。"
+                     f"帳號 {username} 已經綁定這支 LINE，但我們剛才送出的訊息被 LINE 拒收了。"
                      f"請先確認已加入官方帳號好友；若已加好友仍收不到，請聯絡管理員協助檢查設定。",
                      add_friend)
 
     if is_friend is True:
         return _page("✅ 已綁定完成",
-                     f"帳號 {user.username} 之後會把相機通知送到這支 LINE。可以關閉此頁了。")
+                     f"帳號 {username} 之後會把相機通知送到這支 LINE。可以關閉此頁了。")
     return _page("✅ 已綁定完成",
-                 f"帳號 {user.username} 之後會把相機通知送到這支 LINE。"
+                 f"帳號 {username} 之後會把相機通知送到這支 LINE。"
                  f"若你沒有收到我們剛送出的歡迎訊息，代表還沒加入官方帳號好友，請按下方按鈕。",
                  add_friend)
 

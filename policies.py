@@ -1,10 +1,8 @@
-"""功能權限政策：目錄（種子預設＝原硬編碼行為）、60 秒 cache、等級比較、寫入路徑分流。
+"""分享等級對照表（給前端藏按鈕用，GET /policies）與寫入路徑分流。
 
-適用對象：透過 camera_access 存取相機的「被分享者」。
-擁有者（無 access 列、憑自己 camera token）與 symotus_admin 不受政策限制。
+端點能不能放行由 permissions.engine 判斷，不看這張表。
 """
 import time
-from typing import Optional
 from sqlalchemy.orm import Session
 from models import FeaturePolicy
 
@@ -100,21 +98,6 @@ def get_policies(db: Session) -> dict:
 
 def invalidate_cache():
     _cache["at"] = 0.0
-
-
-def level_allows(db: Session, feature_key: str, user_level: Optional[str]) -> bool:
-    """被分享者以 user_level 能否使用 feature_key。政策缺列時 fail-safe 回退預設。"""
-    pol = get_policies(db).get(feature_key)
-    if pol is None:
-        default = next((lv for k, lv, _ in FEATURE_DEFAULTS if k == feature_key), "full")
-        pol = {"min_level": default, "enabled": True}
-    if not pol["enabled"]:
-        return False
-    need = LEVEL_ORDER.get(pol["min_level"], 2)
-    have = LEVEL_ORDER.get(user_level or "photos_stream", 1)
-    if need >= LEVEL_ORDER["owner_only"]:
-        return False  # owner_only：被分享者一律不可
-    return have >= need
 
 
 def feature_for_write(path: str) -> str:

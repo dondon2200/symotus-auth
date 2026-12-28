@@ -17,10 +17,10 @@ from typing import Optional
 
 import httpx
 from fastapi import HTTPException
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
-import permissions.settings as perm_settings
-from models import BillingSubscriptionV2, CameraAccess, User
+from models import BillingSubscriptionV2, User
 from permissions.engine import visible_camera_ids
 
 logger = logging.getLogger(__name__)
@@ -38,13 +38,9 @@ def invalidate_serial_cache() -> None:
 
 
 def allowed_camera_ids(db: Session, user: User) -> Optional[list]:
-    """用戶可見的 camera_id 列表；None＝不限。new 模式用新規則，legacy／shadow 用 camera_access。"""
-    if perm_settings.get_engine_mode() == "new":
-        ids = visible_camera_ids(db, user)
-        return None if ids is None else sorted(ids)
-    if user.role == "symotus_admin":
-        return None
-    return [a.camera_id for a in db.query(CameraAccess).filter(CameraAccess.user_id == user.id).all()]
+    """用戶可見的 camera_id 列表（已排序）；None＝不限（平台成員）。"""
+    ids = visible_camera_ids(db, user)
+    return None if ids is None else sorted(ids)
 
 
 def nas_path_is_safe(path: str) -> bool:
@@ -79,13 +75,13 @@ def serial_from_path(path: str) -> Optional[str]:
 
 async def _fetch_camera_list() -> Optional[list]:
     """以平台 token 取 Camera Backend 完整相機清單；失敗回 None。"""
-    import routers.cameras as cameras_mod   # 延後匯入，避免循環
-    tok = await cameras_mod._get_admin_camera_token()
-    if not tok:
-        return None
+    from services import camera_backend   # 延後匯入，避免循環
     try:
+        tok = await camera_backend._get_admin_camera_token()
+        if not tok:
+            return None
         async with httpx.AsyncClient(timeout=15) as client:
-            resp = await client.get(f"{cameras_mod.CAMERA_BACKEND_URL}/api/cameras",
+            resp = await client.get(f"{camera_backend.CAMERA_BACKEND_URL}/api/cameras",
                                     headers={"Authorization": f"Bearer {tok}"},
                                     params={"limit": 1000})
         if resp.status_code != 200:
@@ -147,11 +143,11 @@ def _needs_refresh(db: Session, serial: str) -> bool:
 async def resolve_serial(db: Session, serial: str) -> Optional[int]:
     """序號 → camera_id；快取過期、或查不到時重抓相機清單。
     同時多個請求只抓一次（進鎖後再檢查）；任何一次嘗試後 30 秒內不再重抓，失敗也一樣。"""
-    if _needs_refresh(db, serial):
+    if await run_in_threadpool(_needs_refresh, db, serial):
         async with _get_lock():
-            if _needs_refresh(db, serial):
+            if await run_in_threadpool(_needs_refresh, db, serial):
                 await _refresh_serial_cache()
-    return serial_to_camera_id(db, serial)
+    return await run_in_threadpool(serial_to_camera_id, db, serial)
 
 
 async def platform_camera_token(db: Session) -> str:
@@ -160,16 +156,19 @@ async def platform_camera_token(db: Session) -> str:
     不可用 user_id=0：Camera Backend 對寫入帶 0 的 token 會 500（camera-delete-backend-500 雷區）。
     找不到平台帳號或 camera_user_id 為空／0 時 fallback 1（並記警告）；
     換不到 token 或連線失敗一律丟 502，絕不退回 0。"""
-    import routers.cameras as cameras_mod   # 延後匯入，避免循環
-    admin = db.query(User).filter(User.camera_email == "admin@timelapse.com",
-                                  User.camera_user_id.isnot(None)).first()
-    uid = admin.camera_user_id if admin else None
+    from services import camera_backend   # 延後匯入，避免循環
+    def platform_uid():
+        admin = db.query(User).filter(User.camera_email == "admin@timelapse.com",
+                                      User.camera_user_id.isnot(None)).first()
+        return admin.camera_user_id if admin else None
+
+    uid = await run_in_threadpool(platform_uid)
     if not uid:
         logger.warning("scope: 找不到 admin@timelapse.com 的 camera_user_id，平台 token 改用 1")
         uid = 1
     try:
         # 暫時物件只用來帶參數，不加入 session
-        tok = await cameras_mod.get_camera_backend_token(
+        tok = await camera_backend.get_camera_backend_token(
             User(role="symotus_admin", camera_email="admin@timelapse.com", camera_user_id=uid))
     except Exception as e:  # noqa: BLE001
         logger.warning("scope: 取平台 token 失敗：%s", e)
@@ -177,12 +176,3 @@ async def platform_camera_token(db: Session) -> str:
     if not tok:
         raise HTTPException(502, "無法取得平台 Camera Backend token（請確認 admin@timelapse.com 帳號與 camera_user_id）")
     return tok
-
-
-async def backend_token(db: Session, user: User, legacy, use_platform: bool) -> str:
-    """閘門通過後取 Camera Backend token。use_platform 由呼叫端依閘門結果傳入（not g.legacy），
-    不在這裡再讀一次模式，避免「new 閘門＋legacy token」。
-    use_platform 為真一律用平台 token（不呼叫 legacy）；否則呼叫原本的找法 legacy()（零參數協程函式）。"""
-    if use_platform:
-        return await platform_camera_token(db)
-    return await legacy()

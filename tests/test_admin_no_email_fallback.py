@@ -13,12 +13,11 @@ user_id 用真實 camera_user_id（未設時 fallback 1），不可用 0——�
 import asyncio
 
 import pytest
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
 
-import routers.cameras as cameras_mod
-from routers.cameras import get_camera_backend_token, list_cameras
-from models import Base, User, CameraAccess
+from services import camera_backend
+from services.camera_backend import get_camera_backend_token
+from routers.cameras import list_cameras
+from tests.perm_helpers import add_user, join_platform, make_factory
 
 
 # ── get_camera_backend_token 單元測試（沿用 test_camera_token_cache.py 的 Fake 慣例）──
@@ -58,8 +57,8 @@ class FakeClient:
 @pytest.fixture(autouse=True)
 def _fakes(monkeypatch):
     calls.clear()
-    cameras_mod._cam_token_cache.clear()
-    monkeypatch.setattr(cameras_mod.httpx, "AsyncClient", FakeClient)
+    camera_backend._cam_token_cache.clear()
+    monkeypatch.setattr(camera_backend.httpx, "AsyncClient", FakeClient)
 
 
 def test_admin_without_camera_email_gets_token_default_uid_1():
@@ -163,22 +162,11 @@ class FakeListClient(FakeClient):
         return R()
 
 
-@pytest.fixture()
-def db():
-    engine = create_engine("sqlite://")
-    Base.metadata.create_all(engine, tables=[User.__table__, CameraAccess.__table__])
-    s = sessionmaker(bind=engine)()
-    yield s
-    s.close()
-
-
-def test_list_cameras_admin_without_camera_email_returns_unfiltered(db, monkeypatch):
-    admin = User(id=1, username="admin1", email="admin1@x.com", role="symotus_admin", camera_email=None)
-    db.add(admin)
-    db.commit()
-
-    monkeypatch.setattr(cameras_mod.httpx, "AsyncClient", FakeListClient)
-
-    result = asyncio.run(list_cameras(current_user=admin, db=db))
+def test_list_cameras_admin_without_camera_email_returns_unfiltered(monkeypatch):
+    s = make_factory()()
+    admin = add_user(s, 1, "symotus_admin"); join_platform(s, admin)
+    monkeypatch.setattr(camera_backend.httpx, "AsyncClient", FakeListClient)
+    result = asyncio.run(list_cameras(current_user=admin, db=s))
     assert result["total"] == 2
     assert len(result["cameras"]) == 2
+    s.close()

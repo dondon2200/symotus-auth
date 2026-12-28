@@ -5,7 +5,7 @@ symotus_admin 在帳號管理切換；前端靠 JWT claim 與 /auth/me 決定要
 """
 import pytest
 from fastapi import FastAPI
-from jose import jwt
+import jwt
 
 from config import settings
 from auth import create_access_token

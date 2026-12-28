@@ -6,6 +6,7 @@
 """
 import asyncio
 import pytest
+from fastapi.responses import Response
 from fastapi import HTTPException
 
 import routers.public_camera as public_mod
@@ -23,23 +24,17 @@ class FakeRequest:
     def __init__(self, params): self.query_params = params
 
 
-class FakeResp:
-    status_code = 200
-    content = b"\xff\xd8jpg"
-    headers = {"content-type": "image/jpeg"}
-
-
 captured: dict = {}
 
 
-class FakeAsyncClient:
-    def __init__(self, *a, **k): pass
-    async def __aenter__(self): return self
-    async def __aexit__(self, *a): return False
-    async def get(self, url, **kw):
-        captured["url"] = url
-        captured["params"] = kw.get("params")
-        return FakeResp()
+class FakeDb:
+    closed = False
+    def close(self): self.closed = True
+
+
+async def _fake_stream(url, *, headers, params):
+    captured["url"], captured["params"] = url, params
+    return Response(b"img")
 
 
 @pytest.fixture(autouse=True)
@@ -56,7 +51,7 @@ def _fakes(monkeypatch):
         return f"/homes/firmness/{SERIAL}"
     monkeypatch.setattr(public_mod, "_camera_serial", fake_serial)
     monkeypatch.setattr(public_mod, "_listing_base_path", fake_listing_base)
-    monkeypatch.setattr(public_mod.httpx, "AsyncClient", FakeAsyncClient)
+    monkeypatch.setattr(public_mod, "stream_image", _fake_stream)
 
 
 def _own(name="a.jpg"):
@@ -66,20 +61,20 @@ def _own(name="a.jpg"):
 def test_extras_dropped_and_thumbnail_defaults_true():
     """未指定 thumbnail 時預設縮圖；夾帶的其他參數一律丟棄。"""
     req = FakeRequest({"path": _own(), "evil": "1"})
-    asyncio.run(get_public_nas_image(token="x", request=req, db=None))
+    asyncio.run(get_public_nas_image(token="x", request=req, db=FakeDb()))
     assert captured["params"] == {"path": _own(), "thumbnail": "true"}
 
 
 def test_original_requested_passes_through():
     """相簿放大檢視要原圖：thumbnail=false 照實轉發。"""
     req = FakeRequest({"path": _own(), "thumbnail": "false", "evil": "1"})
-    asyncio.run(get_public_nas_image(token="x", request=req, db=None))
+    asyncio.run(get_public_nas_image(token="x", request=req, db=FakeDb()))
     assert captured["params"] == {"path": _own(), "thumbnail": "false"}
 
 
 def test_limit_whitelisted():
     req = FakeRequest({"path": _own(), "limit": "5"})
-    asyncio.run(get_public_nas_image(token="x", request=req, db=None))
+    asyncio.run(get_public_nas_image(token="x", request=req, db=FakeDb()))
     assert captured["params"] == {"path": _own(), "thumbnail": "true", "limit": "5"}
 
 
@@ -87,7 +82,7 @@ def test_other_camera_path_forbidden():
     """核心回歸：同分享者名下其他相機的路徑必須 403（實測曾可讀取）。"""
     req = FakeRequest({"path": f"/homes/firmness/{OTHER_SERIAL}/2026-08-14/x.jpg"})
     with pytest.raises(HTTPException) as e:
-        asyncio.run(get_public_nas_image(token="x", request=req, db=None))
+        asyncio.run(get_public_nas_image(token="x", request=req, db=FakeDb()))
     assert e.value.status_code == 403
     assert captured == {}, "不得把請求轉給 Camera Backend"
 
@@ -96,14 +91,14 @@ def test_prefix_confusion_forbidden():
     """serial 前綴相同的別台相機（如 2025061200005X）不得放行。"""
     req = FakeRequest({"path": f"/homes/firmness/{SERIAL}X/2026-08-14/x.jpg"})
     with pytest.raises(HTTPException) as e:
-        asyncio.run(get_public_nas_image(token="x", request=req, db=None))
+        asyncio.run(get_public_nas_image(token="x", request=req, db=FakeDb()))
     assert e.value.status_code == 403
 
 
 def test_missing_path_rejected():
     req = FakeRequest({"thumbnail": "false"})
     with pytest.raises(HTTPException) as e:
-        asyncio.run(get_public_nas_image(token="x", request=req, db=None))
+        asyncio.run(get_public_nas_image(token="x", request=req, db=FakeDb()))
     assert e.value.status_code == 400
 
 
@@ -120,7 +115,7 @@ def test_non_serial_layout_allowed(monkeypatch):
     monkeypatch.setattr(public_mod, "_camera_serial", no_serial)
     monkeypatch.setattr(public_mod, "_listing_base_path", listing_base)
     req = FakeRequest({"path": "/homes/james/ipcam/10_03_40_020.jpg"})
-    asyncio.run(get_public_nas_image(token="x", request=req, db=None))
+    asyncio.run(get_public_nas_image(token="x", request=req, db=FakeDb()))
     assert captured["params"]["path"] == "/homes/james/ipcam/10_03_40_020.jpg"
 
 
@@ -133,7 +128,7 @@ def test_non_serial_layout_other_folder_forbidden(monkeypatch):
     monkeypatch.setattr(public_mod, "_listing_base_path", listing_base)
     req = FakeRequest({"path": "/homes/james/other/10_03_40_020.jpg"})
     with pytest.raises(HTTPException) as e:
-        asyncio.run(get_public_nas_image(token="x", request=req, db=None))
+        asyncio.run(get_public_nas_image(token="x", request=req, db=FakeDb()))
     assert e.value.status_code == 403
     assert captured == {}
 
@@ -148,7 +143,7 @@ def test_unresolvable_base_returns_503(monkeypatch):
     monkeypatch.setattr(public_mod, "_listing_base_path", no_base)
     req = FakeRequest({"path": "/homes/james/ipcam/a.jpg"})
     with pytest.raises(HTTPException) as e:
-        asyncio.run(get_public_nas_image(token="x", request=req, db=None))
+        asyncio.run(get_public_nas_image(token="x", request=req, db=FakeDb()))
     assert e.value.status_code == 503
     assert captured == {}
 
@@ -156,6 +151,6 @@ def test_unresolvable_base_returns_503(monkeypatch):
 def test_parent_traversal_forbidden():
     req = FakeRequest({"path": f"/homes/firmness/{SERIAL}/../{OTHER_SERIAL}/x.jpg"})
     with pytest.raises(HTTPException) as e:
-        asyncio.run(get_public_nas_image(token="x", request=req, db=None))
+        asyncio.run(get_public_nas_image(token="x", request=req, db=FakeDb()))
     assert e.value.status_code == 403
     assert captured == {}

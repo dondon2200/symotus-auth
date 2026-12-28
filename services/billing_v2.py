@@ -231,17 +231,6 @@ def locked_camera_ids(db: Session) -> set[int]:
     return set(get_lock_map(db).keys())
 
 
-def locked_serial_in_path(db: Session, path: str) -> bool:
-    """NAS 單張照片只帶路徑（/homes/firmness/{serial}/...），以 serial 反查是否屬於鎖定相機。"""
-    if not path:
-        return False
-    for info in get_lock_map(db).values():
-        serial = info.get("serial")
-        if serial and f"/{serial}/" in f"{path}/":
-            return True
-    return False
-
-
 def camera_billing_flags(db: Session, user: User, today: Optional[date] = None) -> dict[int, dict]:
     """{camera_id: {"overdue": bool, "payment_pending": bool}}，只對付款人（reseller）與 admin。
 

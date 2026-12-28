@@ -16,6 +16,8 @@ from datetime import datetime
 import pytest
 from fastapi import FastAPI
 
+from services import spark_jobs
+from routers import gdrive as gdrive_routes, video_share
 from routers import jobs as jobs_module
 from routers.jobs import router as jobs_router
 from models import TimelapsJob
@@ -25,6 +27,8 @@ from models import TimelapsJob
 def app():
     a = FastAPI()
     a.include_router(jobs_router)
+    a.include_router(gdrive_routes.router)
+    a.include_router(video_share.router)
     return a
 
 
@@ -60,7 +64,7 @@ def _patch_spark(monkeypatch, by_job_id):
             payload = by_job_id.get(job_id, {"status": "completed"})
             return _FakeResponse(200, payload)
 
-    monkeypatch.setattr(jobs_module.httpx, "AsyncClient", _FakeClient)
+    monkeypatch.setattr(spark_jobs.httpx, "AsyncClient", _FakeClient)
 
 
 def _make_job(db, user_id, job_id, status="processing", video_duration_secs=None):
@@ -120,13 +124,14 @@ def test_put已有真值不被後續None覆蓋(client, user, auth_headers, db, m
     assert job.video_duration_secs == 99.0
 
 
-def test_internal端點同樣的補值語意(client, db, user):
+def test_internal端點同樣的補值語意(client, db, user, monkeypatch):
     """/jobs/internal/{id} 是 Spark server-to-server callback，本來就直接信任
-    payload，不受本次「PUT /jobs/{id} 改向 Spark 查證」影響，不需要 monkeypatch。"""
+    payload，不受本次「PUT /jobs/{id} 改向 Spark 查證」影響，不需要 mock Spark。"""
+    monkeypatch.setattr(jobs_module, "CAMERA_SERVICE_KEY", "svc-key")
     _make_job(db, user.id, "j4", status="processing")
 
     r1 = client.put("/jobs/internal/j4", json={"status": "completed", "percent_complete": 100},
-                     headers={"x-service-key": "spark-callback"})
+                     headers={"x-service-key": "svc-key"})
     assert r1.status_code == 200
     job = db.query(TimelapsJob).filter(TimelapsJob.job_id == "j4").first()
     assert job.video_duration_secs is None
@@ -134,7 +139,7 @@ def test_internal端點同樣的補值語意(client, db, user):
 
     r2 = client.put("/jobs/internal/j4", json={"status": "completed", "percent_complete": 100,
                                                 "video_duration_secs": 42.5},
-                     headers={"x-service-key": "spark-callback"})
+                     headers={"x-service-key": "svc-key"})
     assert r2.status_code == 200
     db.refresh(job)
     assert job.video_duration_secs == 42.5

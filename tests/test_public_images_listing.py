@@ -4,6 +4,7 @@
 import asyncio
 import pytest
 
+from routers import camera_media
 import routers.public_camera as pub
 import routers.cameras as cams
 
@@ -31,7 +32,7 @@ def test_camera_id_forced_and_params_whitelisted(monkeypatch):
         captured.update(token=cam_token, camera_id=camera_id, params=params)
         return {"ok": True}
 
-    monkeypatch.setattr(cams, "list_nas_images_backend", fake_list)
+    monkeypatch.setattr(camera_media, "list_nas_images_backend", fake_list)
     req = FakeRequest({"limit": "8", "camera_id": "999", "evil": "1",
                        "start_time": "2026-08-14T00:00:00"})
     result = asyncio.run(pub.get_public_nas_images("tok", req, db=None))

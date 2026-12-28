@@ -1,6 +1,4 @@
-"""角色政策功能鍵 → 新規則（規格 §7.3，S7）。new 模式下 role_policies.role_allows 改查這裡。
-
-清理階段刪掉 role_policies 表後，判斷只剩這張對應表。"""
+"""功能鍵 → 組織層級與職務動作的對應（規格 §7.3）。呼叫端用 role_policies.role_allows。"""
 from permissions.engine import can, can_org, check_user_and_org, member_actions, visible_camera_ids
 
 ROLE_KEYS = (

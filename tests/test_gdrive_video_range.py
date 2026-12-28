@@ -10,7 +10,8 @@ from fastapi.testclient import TestClient
 
 from database import SessionLocal, engine
 from models import GoogleDriveCredential, GDriveJob
-import routers.jobs as jobs_module
+from services import spark_jobs
+from routers import gdrive as gdrive_routes, video_share
 from routers.jobs import router as jobs_router
 from auth import create_video_ticket
 
@@ -41,13 +42,15 @@ def video_client(db, monkeypatch):
         t.create(bind=engine, checkfirst=True)
     _fake_spark.seen = []
     real_client = httpx.AsyncClient
-    monkeypatch.setattr(jobs_module.httpx, "AsyncClient",
+    monkeypatch.setattr(spark_jobs.httpx, "AsyncClient",
                         lambda **kw: real_client(transport=httpx.MockTransport(_fake_spark), **kw))
     a = FastAPI()
     a.include_router(jobs_router)
+    a.include_router(gdrive_routes.router)
+    a.include_router(video_share.router)
     with TestClient(a, base_url="https://testserver") as c:
         yield c
-    monkeypatch.setattr(jobs_module.httpx, "AsyncClient", real_client)
+    monkeypatch.setattr(spark_jobs.httpx, "AsyncClient", real_client)
 
 
 @pytest.fixture()
@@ -93,5 +96,5 @@ def test_unsatisfiable_range_returns_416(video_client, video_url):
 
 def test_api_key_still_sent_and_not_leaked(video_client, video_url):
     r = video_client.get(video_url, headers={"Range": "bytes=0-9"})
-    assert _fake_spark.seen[-1]["x-api-key"] == jobs_module.SPARK_API_KEY
+    assert _fake_spark.seen[-1]["x-api-key"] == spark_jobs.SPARK_API_KEY
     assert "x-api-key" not in r.headers

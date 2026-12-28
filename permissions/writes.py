@@ -8,8 +8,9 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from models import CameraAccess, CameraGrant, CameraOwnership, GuestGrant, Organization, ResellerCustomer, User
-from permissions.catalog import GUEST_MAX_LEVEL, JOB_ROLE_TIER, LEVEL_ORDER, TIERS
+from models import (CameraAccess, CameraGrant, CameraNotifyPref, CameraOwnership, GuestGrant, Organization,
+                    ResellerCustomer, User)
+from permissions.catalog import (DEFAULT_ROLE_FOR_TIER, GUEST_MAX_LEVEL, JOB_ROLE_TIER, LEVEL_ORDER, TIERS, cap_level)
 
 ADMIN_ORG_NAME = "Symotus"
 
@@ -97,7 +98,7 @@ def active_grant(db: Session, camera_id: int, org_id: int) -> Optional[CameraGra
 
 def grant_camera(db: Session, camera_id: int, org_id: int, granted_by_org_id: int, level: str,
                  created_by: Optional[int] = None, source: str = "sync") -> CameraGrant:
-    """跨組織授權；已有有效授權就更新等級與授權來源。source：sync（舊表同步）｜manual（API）。"""
+    """跨組織授權；已有有效授權就更新等級與授權來源。source：sync（切換前由舊表產生）｜manual（API）。"""
     if source not in ("sync", "manual"):
         raise InvariantError(f"未知的授權來源：{source}")
     if level not in LEVEL_ORDER:
@@ -162,11 +163,69 @@ def revoke_guest(db: Session, guest_grant: GuestGrant, reason: str) -> None:
     db.flush()
 
 
+def ensure_org(db: Session, user: User) -> None:
+    """確保帳號有所屬組織，並補上二房東的客戶關係。建帳、改角色、改所屬二房東之後都要呼叫。
+
+    平台與二房東帳號一定有組織。end_user 有上層（reseller_id）才有自己的組織；
+    只靠分享連結取得相機的人是訪客，不建組織。"""
+    if user.org_id is None:
+        if user.role == "symotus_admin":
+            org = get_or_create_admin_org(db)
+        elif user.role == "reseller" or (user.role == "end_user" and user.reseller_id is not None):
+            org = create_org(db, user.full_name or user.username, user.role, created_by=user.created_by)
+        else:
+            return
+        set_member(db, user, org, DEFAULT_ROLE_FOR_TIER[org.tier])
+    if user.role != "end_user" or user.reseller_id is None or _org(db, user.org_id).tier != "end_user":
+        return
+    upper = db.get(User, user.reseller_id)
+    if upper is not None and upper.org_id and _org(db, upper.org_id).tier == "reseller":
+        add_reseller_customer(db, upper.org_id, user.org_id, created_by=upper.id)
+
+
+def grant_to_user(db: Session, camera_id: int, user: User, level: str, by: User) -> str:
+    """把相機給某個帳號（核准存取請求、帳號邀請夾帶相機），回傳實際生效的等級。
+
+    有客戶組織的人 → 授權給他的組織；沒有組織的人 → 訪客授權（最高到縮時與下載）。
+    平台成員與負責這台相機的二房東本來就有權限，不寫任何列。
+    呼叫端要先確認 by 有資格授權；這裡只守資料的不變條件。"""
+    from services.notify_prefs import default_on
+    org = _org(db, user.org_id) if user.org_id else None
+    if org is not None and org.tier != "end_user":
+        own = db.get(CameraOwnership, camera_id)
+        if org.tier == "admin" or (own is not None and own.reseller_org_id == org.id):
+            return "full"
+        raise InvariantError("相機不能授權給其他二房東；要換負責單位請由平台調整相機歸屬")
+    if org is None:
+        level = cap_level(level, GUEST_MAX_LEVEL)
+        grant_guest(db, camera_id, user.id, level)
+    else:
+        if not by.org_id:
+            raise InvariantError("授權人不屬於任何組織")
+        grant_camera(db, camera_id, org.id, by.org_id, level, created_by=by.id, source="manual")
+    default_on(db, user.id, camera_id)
+    return level
+
+
+def transfer_ownership(db: Session, camera_id: int, reseller_org_id: Optional[int], by: Optional[int]) -> int:
+    """更換負責單位（None = admin 直營），並撤銷舊負責單位發出的授權；回傳撤銷幾筆。
+
+    授權方只能是平台或目前的負責二房東；不撤銷的話，舊二房東的客戶會繼續看得到相機。"""
+    set_ownership(db, camera_id, reseller_org_id, source="manual", by=by)
+    keep = {get_or_create_admin_org(db).id, reseller_org_id}
+    revoked = 0
+    for g in db.query(CameraGrant).filter(CameraGrant.camera_id == camera_id,
+                                          CameraGrant.revoked_at.is_(None)).all():
+        if g.granted_by_org_id not in keep:
+            revoke_grant(db, g, "ownership_changed")
+            revoked += 1
+    return revoked
+
+
 def purge_camera(db: Session, camera_id: int, reason: str = "camera_deleted") -> dict:
     """相機已從 Camera Backend 刪除：清掉 auth 這邊所有指向它的權限資料，回傳各表動到的筆數。
 
-    歸屬列與舊表 camera_access 直接刪（留著的話同步會依 camera_access 把歸屬補回來）；
-    組織授權與訪客授權改成已撤銷，保留紀錄。重複呼叫不會出錯。"""
+    歸屬列、通知開關與已退場的 camera_access 直接刪；組織授權與訪客授權改成已撤銷，保留紀錄。重複呼叫不會出錯。"""
     out = {"camera_id": camera_id, "ownership": 0, "grants": 0, "guests": 0, "accesses": 0}
     out["ownership"] = db.query(CameraOwnership).filter(CameraOwnership.camera_id == camera_id).delete()
     for g in db.query(CameraGrant).filter(CameraGrant.camera_id == camera_id,
@@ -177,5 +236,6 @@ def purge_camera(db: Session, camera_id: int, reason: str = "camera_deleted") ->
                                           GuestGrant.revoked_at.is_(None)).all():
         revoke_guest(db, gg, reason)
         out["guests"] += 1
+    db.query(CameraNotifyPref).filter(CameraNotifyPref.camera_id == camera_id).delete()
     out["accesses"] = db.query(CameraAccess).filter(CameraAccess.camera_id == camera_id).delete()
     return out
