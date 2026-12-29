@@ -460,15 +460,22 @@ async def resume_gdrive_job(
     if params.get("dissolve_hold_sec") is not None and params.get("duration_seconds"):
         raise HTTPException(422, "疊化不能和指定影片長度一起使用，請改用「每幾天取一天」控制長度")
 
-    def save():
+    def save() -> bool:
+        # 以條件式更新「搶下」這次續傳：連點時只有一個請求能啟動下載
+        changes = {"status": "pending", "error_message": None}
         if overrides:
-            job.job_params = json.dumps(params, ensure_ascii=False)
+            changes["job_params"] = json.dumps(params, ensure_ascii=False)
+        claimed = db.query(GDriveJob).filter(
+            GDriveJob.id == job_id, GDriveJob.status.in_(("interrupted", "failed")),
+        ).update(changes, synchronize_session=False)
+        db.commit()
+        if claimed == 1 and overrides:
             logger.info("gdrive job %s 續傳並覆寫設定：%s", job_id, overrides)
-
-        job.status = "pending"; job.error_message = None; db.commit()
         db.refresh(job)
+        return claimed == 1
 
-    await run_in_threadpool(save)
+    if not await run_in_threadpool(save):
+        return {"job_id": job.id, "status": job.status, "message": "此任務正在執行中"}
 
     gdrive_pipeline._launch_gdrive_pipeline(
         job.id,
@@ -648,9 +655,11 @@ def gdrive_spark_callback(
             or job_access._secret_matches(request.headers.get("x-api-key"), spark_jobs.SPARK_API_KEY)):
         raise HTTPException(403, "Invalid callback credentials")
 
-    job = db.query(GDriveJob).filter(GDriveJob.id == job_id).first()
+    job = db.query(GDriveJob).filter(GDriveJob.id == job_id).with_for_update().first()
     if not job:
         return {"message": "job not found, ignored"}
+    if body.status and not spark_jobs.accepts_status(job.status, body.status):
+        return {"message": "stale status, ignored"}   # 晚到或亂序的回報
 
     transitioned = False
     if body.status:

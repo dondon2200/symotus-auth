@@ -132,7 +132,13 @@ async def refresh_token(body: RefreshRequest, db: Session = Depends(get_db)):
         user = db.query(User).filter(User.id == db_token.user_id, User.is_active == True).first()
         if not user:
             raise HTTPException(status_code=401, detail="User not found")
-        db_token.revoked = True
+        # 以條件式更新「搶下」這枚 token：同一枚同時送來多次，只有一個請求換得到新的
+        claimed = db.query(RefreshToken).filter(
+            RefreshToken.id == db_token.id, RefreshToken.revoked == False,  # noqa: E712
+        ).update({"revoked": True}, synchronize_session=False)
+        if claimed != 1:
+            db.rollback()
+            raise HTTPException(status_code=401, detail="Refresh token 無效或已過期")
         new_refresh = create_refresh_token()
         db.add(RefreshToken(user_id=user.id, token=new_refresh,
             expires_at=datetime.utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)))

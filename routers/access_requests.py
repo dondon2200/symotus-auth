@@ -182,6 +182,12 @@ async def create_access_request(
         # 計費 v2：鎖定中的相機不開放新的存取（與接受分享連結同一條規則）
         assert_camera_unlocked(db, current_user, body.camera_id)
 
+        # 鎖住申請人自己的列再查一次：連點兩下會同時通過前面的檢查
+        db.query(User.id).filter(User.id == current_user.id).with_for_update().first()
+        existing = _pending(db, current_user.id, body.camera_id)
+        if existing:
+            return {"id": existing.id, "status": "pending", "reused": True}
+
         req = CameraAccessRequest(
             camera_id=body.camera_id,
             camera_name=cam.get("name") or f"相機 #{body.camera_id}",
@@ -248,7 +254,8 @@ class ApproveBody(BaseModel):
 
 
 def _load_for_decision(db: Session, req_id: int, current_user: User) -> CameraAccessRequest:
-    req = db.query(CameraAccessRequest).filter(CameraAccessRequest.id == req_id).first()
+    # 鎖到 commit：同時按兩次核准／拒絕，第二個會等到結果再回 409，不會重複授權或通知
+    req = db.query(CameraAccessRequest).filter(CameraAccessRequest.id == req_id).with_for_update().first()
     # 無權處理的人不該知道這筆請求存在 → 一律 404
     if not req or not _can_decide(db, current_user, req.camera_id):
         raise HTTPException(404, "請求不存在")
@@ -267,7 +274,8 @@ def approve_access_request(
     if body.permission_level not in PERMISSION_LEVELS:
         raise HTTPException(400, "未知的權限模式")
     req = _load_for_decision(db, req_id, current_user)
-    requester = db.query(User).filter(User.id == req.requester_id).first()
+    # 一併鎖住申請人：他的另一筆申請可能正由別人核准，兩邊會搶著決定他的上層與組織
+    requester = db.query(User).filter(User.id == req.requester_id).with_for_update().first()
     if not requester or not requester.is_active:
         raise HTTPException(400, "請求者的帳號已停用或不存在")
 

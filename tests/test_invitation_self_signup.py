@@ -670,3 +670,15 @@ def test_full_with_email_still_sets_limit_one_after_public_branch_added(db, rese
     out = _create(db, reseller, "full", invitee_email="carol@example.com")
     inv = db.query(CameraInvitation).filter_by(token=out["token"]).first()
     assert inv.signup_limit == 1
+
+
+def test_舊連結過期後_重新建立會拿到新連結(db, reseller):
+    """2026-12-28：原本會回收已過期的那條，對方打開只看到「已過期」。"""
+    from datetime import datetime, timedelta
+    old = _create(db, reseller, "photos_stream")
+    inv = db.query(CameraInvitation).filter_by(token=old["token"]).one()
+    inv.expires_at = datetime.utcnow() - timedelta(hours=1)
+    db.commit()
+    new = _create(db, reseller, "photos_stream")
+    assert new["token"] != old["token"] and not new.get("reused")
+    assert _create(db, reseller, "photos_stream")["token"] == new["token"]

@@ -154,7 +154,18 @@ async def update_job(
     data = await spark_jobs._query_spark_job(job_id) if claimed in ("completed", "failed") else None
 
     def apply():
+        # 重讀並鎖住：等 Spark 回應的這段時間，任務可能已被背景同步或另一個分頁改成終態
+        job = db.query(TimelapsJob).filter(TimelapsJob.job_id == job_id).populate_existing().with_for_update().first()
+        if not job:
+            raise HTTPException(404, "Job 不存在")
         notify_after_commit = False
+        # 晚到的進度（例如輪詢中的舊分頁）不能把已結束的任務改回處理中，整筆略過
+        if body.status is None:
+            stale = (job.status or "").lower() == "completed"
+        else:
+            stale = not spark_jobs.accepts_status(job.status, body.status)
+        if stale:
+            return job
         if body.status is not None:
             # 呼叫端可能送 "Completed"；spark_status 已被 _spark_status_to_local 正規化成
             # 小寫，兩邊要在同一個大小寫基準上比較，否則真實請求會被誤判成偽報。
@@ -262,9 +273,11 @@ def internal_update_job(
     if not job_access._secret_matches(request.headers.get("x-service-key"), CAMERA_SERVICE_KEY):
         raise HTTPException(403, "Invalid service key")
 
-    job = db.query(TimelapsJob).filter(TimelapsJob.job_id == job_id).first()
+    job = db.query(TimelapsJob).filter(TimelapsJob.job_id == job_id).with_for_update().first()
     if not job:
         return {"message": "Job not found, ignored"}
+    if body.status is not None and not spark_jobs.accepts_status(job.status, body.status):
+        return {"message": "Stale update, ignored"}   # 晚到或亂序的回報
 
     if body.status is not None:
         # 只在「從非 completed 轉為 completed」時寫入 completed_at，避免重複

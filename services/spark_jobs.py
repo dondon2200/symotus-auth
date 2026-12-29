@@ -48,6 +48,19 @@ def _spark_status_to_local(raw: Optional[str]) -> Optional[str]:
     return None
 
 
+def accepts_status(current: Optional[str], incoming: Optional[str]) -> bool:
+    """任務目前是 current，能不能改成 incoming。擋掉晚到或亂序的回報把結果改回去。
+
+    completed 是最終結果；failed 之後只接受 completed（Spark 自己重跑成功）。
+    使用者續傳 Drive 任務是另一條路，直接改回 pending，不經過這裡。"""
+    cur, new = (current or "").lower(), _spark_status_to_local(incoming)
+    if cur == "completed":
+        return new == "completed"
+    if cur == "failed":
+        return new in ("completed", "failed")
+    return True
+
+
 def parse_spark_completed_at(raw, now: datetime) -> datetime:
     """把 Spark `GET /jobs/{id}` 回傳的 completed_at 解析成 naive UTC。
 

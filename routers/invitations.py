@@ -135,6 +135,7 @@ def create_invitation(
         CameraInvitation.status.in_(["pending", "accepted"]),
         CameraInvitation.is_public == body.is_public,
         CameraInvitation.invitee_email == invitee_email,   # 不同對象各自成鏈
+        or_(CameraInvitation.expires_at.is_(None), CameraInvitation.expires_at > datetime.utcnow()),
     ).first()
     if existing_inv:
         invite_url = f"{FRONTEND_URL}/camera-invite/{existing_inv.token}"
@@ -385,7 +386,8 @@ async def signup_via_invitation(
     _rate_limit(request, "invite_signup", 5)
 
     def create_account():
-        inv = db.query(CameraInvitation).filter(CameraInvitation.token == token).first()
+        # 鎖住連結：名額檢查到 commit 之間不能有另一個註冊插進來，否則會超收
+        inv = db.query(CameraInvitation).filter(CameraInvitation.token == token).with_for_update().first()
         if not inv:
             raise HTTPException(404, "邀請連結不存在")
         if inv.status == "revoked":

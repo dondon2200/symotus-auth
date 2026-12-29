@@ -15,6 +15,7 @@
 import asyncio
 import logging
 import os
+import threading
 import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -40,6 +41,7 @@ DEDUP_WINDOW_SECS = 600
 STALE_HOURS = 24
 
 _recent: dict[str, float] = {}
+_recent_lock = threading.Lock()   # 呼叫端跑在多條工作執行緒，查與寫要一次做完
 # 持有 fire-and-forget 任務的強引用，否則 event loop 只留弱引用，推播可能在送出前被 GC 掉
 
 
@@ -137,17 +139,21 @@ def schedule_job_notification(db: Session, kind: str, key, owner_id: int, title:
         return False
     dedup_key = f"{kind}:{key}"
     now = time.monotonic()
-    for k, t in list(_recent.items()):
-        if now - t > DEDUP_WINDOW_SECS:
-            _recent.pop(k, None)
-    if dedup_key in _recent:
-        return False
+    with _recent_lock:
+        for k, t in list(_recent.items()):
+            if now - t > DEDUP_WINDOW_SECS:
+                _recent.pop(k, None)
+        if dedup_key in _recent:
+            return False
+        _recent[dedup_key] = now
     if status == "completed" and _is_stale(completed_at):
         logger.info("job_notifier: %s 完成時間過舊，只對齊狀態不推播", dedup_key)
-        _recent[dedup_key] = now
         return False
-    line_ids = owner_line_ids(db, owner_id)
-    _recent[dedup_key] = now
+    try:
+        line_ids = owner_line_ids(db, owner_id)
+    except Exception:
+        _recent.pop(dedup_key, None)   # 沒推成，讓下一次觸發可以再試
+        raise
     if not line_ids:
         return False
     url = _job_url(kind, key)

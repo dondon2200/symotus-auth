@@ -8,7 +8,7 @@ import routers.jobs as jobs_module
 from routers import gdrive as gdrive_routes
 from auth import create_access_token, create_gdrive_callback_ticket, create_video_ticket
 from database import engine, get_db
-from models import GDriveJob
+from models import GDriveJob, TimelapsJob
 from services import rate_limit as rl
 
 
@@ -107,3 +107,45 @@ def test_換假ip不能繞過限流():
     assert e.value.status_code == 429
     rl.rate_limit(Req("8.8.4.4, 172.18.0.1"), "login", 3)   # 別的來源不受影響
     rl._rl_buckets.clear()
+
+
+# ── 晚到或亂序的回報（2026-12-28 冪等測試）─────────────────────────────
+
+@pytest.mark.parametrize("current,incoming,ok", [
+    ("processing", "completed", True), ("processing", "failed", True), ("pending", "processing", True),
+    ("completed", "completed", True), ("completed", "processing", False), ("completed", "failed", False),
+    ("Completed", "processing", False), ("failed", "completed", True), ("failed", "processing", False),
+    (None, "processing", True),
+])
+def test_accepts_status(current, incoming, ok):
+    assert spark_jobs.accepts_status(current, incoming) is ok
+
+
+def test_drive回呼亂序_完成後不會倒退也不改完成時間(env):
+    client, db, job, _ = env
+    url = f"/jobs/gdrive/callback/{job.id}?t={create_gdrive_callback_ticket(job.id)}"
+    client.post(url, json={"status": "completed"})
+    db.refresh(job)
+    done = job.completed_at
+    for late in ({"status": "processing"}, {"status": "failed", "error": "晚到"}, {"status": "completed"}):
+        assert client.post(url, json=late).status_code == 200
+        db.refresh(job)
+        assert (job.status, job.completed_at, job.error_message) == ("completed", done, None)
+
+
+def test_相機任務完成後_晚到的進度不會倒退(env, monkeypatch):
+    client, db, _, u = env
+    monkeypatch.setattr(jobs_module, "CAMERA_SERVICE_KEY", "svc")
+    row = TimelapsJob(user_id=u.id, job_id="late", status="processing")
+    db.add(row); db.commit()
+    svc = {"x-service-key": "svc"}
+    client.put("/jobs/internal/late", json={"status": "completed", "percent_complete": 100}, headers=svc)
+    db.refresh(row)
+    done = row.completed_at
+    client.put("/jobs/internal/late", json={"status": "processing", "percent_complete": 10}, headers=svc)
+    me = {"Authorization": f"Bearer {create_access_token(u, db)}"}
+    for body in ({"status": "processing", "percent_complete": 10}, {"percent_complete": 10}):
+        r = client.put("/jobs/late", json=body, headers=me)
+        assert r.status_code == 200 and r.json()["status"] == "completed"
+    db.refresh(row)
+    assert (row.status, row.percent_complete, row.completed_at) == ("completed", 100, done)

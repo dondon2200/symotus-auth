@@ -169,6 +169,12 @@ def ensure_org(db: Session, user: User) -> None:
     平台與二房東帳號一定有組織。end_user 有上層（reseller_id）才有自己的組織；
     只靠分享連結取得相機的人是訪客，不建組織。"""
     if user.org_id is None:
+        # 鎖住帳號再看一次：同一人的兩個請求同時走到這裡，會各建一個組織。
+        # 只重讀組織欄位，呼叫端還沒寫入的變更（例如剛設定的 reseller_id）要保留。
+        locked = db.query(User.org_id).filter(User.id == user.id).with_for_update().scalar()
+        if locked is not None:
+            db.refresh(user, ["org_id", "job_role", "job_role_id"])
+    if user.org_id is None:
         if user.role == "symotus_admin":
             org = get_or_create_admin_org(db)
         elif user.role == "reseller" or (user.role == "end_user" and user.reseller_id is not None):

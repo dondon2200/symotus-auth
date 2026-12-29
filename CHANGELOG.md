@@ -30,6 +30,9 @@
 
 ### Fixed
 - `init_admin.py` 建立的第一個管理員沒有所屬組織，登入後看不到任何東西
+- 同一請求同時送達多次時只生效一次：分享連結註冊名額、存取申請與核准／拒絕、縮時完成通知、refresh token 換發、Drive 續傳（`tests/test_concurrent_requests.py`，需 `TEST_PG_URL`）
+- 重新產生分享連結時，不再沿用已過期的舊連結
+- 已完成的任務不會被晚到的 Spark 回報改回處理中或失敗
 
 ### Added
 - **組織制權限子專案 4B-2：相機總覽與權限同步後端支援**（2026-12-11，`routers/orgs.py`、`routers/admin.py`）
