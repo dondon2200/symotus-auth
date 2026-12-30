@@ -62,7 +62,42 @@ def test_lookup_not_exists(db):
 def test_lookup_has_access_returns_name(db):
     u = _user(db, 1); guest_camera(db, 7, u, "photos_stream")
     r = _lookup(db, u, ip_address="192.168.108.1", port=8181)
-    assert r == {"exists": True, "camera_id": 7, "has_access": True, "camera_name": "北屯工地 A 棟"}
+    assert r == {"exists": True, "camera_id": 7, "has_access": True, "camera_name": "北屯工地 A 棟",
+                 "matched_by": "ip", "replacement_candidate": False,
+                 "current_serial": "2025061200099", "ip_address": "192.168.108.1"}
+
+
+# ── 換機判斷（2026-12-30）：新機接上原路由器時 IP 相同、序號不同 ────────────────
+def test_lookup_ip_match_with_other_serial_is_replacement(db):
+    r = _lookup(db, _user(db, 1, "symotus_admin"), ip_address="192.168.108.1", port=8181, serial="2025061200111")
+    assert r["camera_id"] == 7
+    assert r["matched_by"] == "ip" and r["replacement_candidate"] is True
+    assert r["current_serial"] == "2025061200099"
+
+
+def test_lookup_serial_match_is_not_replacement(db):
+    r = _lookup(db, _user(db, 1, "symotus_admin"), ip_address="192.168.109.1", port=8181, serial="2025061200099")
+    assert r["matched_by"] == "serial" and r["replacement_candidate"] is False
+
+
+def test_lookup_camera_without_serial_is_same_camera(db):
+    """相機還沒讀到序號（pending）：當作同一台，不要叫人換機。"""
+    r = _lookup(db, _user(db, 1, "symotus_admin"), ip_address="192.168.109.1", port=8181, serial="2025061200111")
+    assert r["camera_id"] == 8 and r["replacement_candidate"] is False
+
+
+def test_lookup_released_camera_is_replacement(db, monkeypatch):
+    """已撤下裝置的相機沒有目前序號，感應到新機就是要接上去。"""
+    async def _cams():
+        return [{**CAMERAS[1], "binding_status": "released"}]
+    monkeypatch.setattr(ar, "_all_cameras", _cams)
+    r = _lookup(db, _user(db, 1, "symotus_admin"), ip_address="192.168.109.1", port=8181, serial="2025061200111")
+    assert r["replacement_candidate"] is True and r["current_serial"] is None
+
+
+def test_lookup_no_access_does_not_leak_replacement_info(db):
+    r = _lookup(db, _user(db, 1), ip_address="192.168.108.1", port=8181, serial="2025061200111")
+    assert r == {"exists": True, "camera_id": 7, "has_access": False, "request_pending": False}
 
 
 def test_lookup_no_access_hides_name(db):

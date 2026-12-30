@@ -84,6 +84,23 @@ def find_camera(cameras: list[dict], ip_address: Optional[str], port: Optional[i
     return None
 
 
+def _match_info(cam: dict, serial: Optional[str]) -> dict:
+    """比到的依據，以及這是不是換機。
+
+    新機接上原路由器後 IP 不變，會以 IP 對到舊相機；序號不同就是換機。
+    相機還沒讀到序號時無從比較，當作同一台；已撤下裝置（released）的則一定是要接新機。"""
+    asked = (serial or "").strip()
+    current = str(cam.get("device_serial_id") or "").strip()
+    by_serial = bool(asked) and asked == current
+    replacement = bool(asked) and not by_serial and (bool(current) or cam.get("binding_status") == "released")
+    return {
+        "matched_by": "serial" if by_serial else "ip",
+        "replacement_candidate": replacement,
+        "current_serial": current or None,
+        "ip_address": cam.get("ip_address"),
+    }
+
+
 def _has_access(db: Session, user: User, camera_id: int) -> bool:
     allowed = camera_backend.get_allowed_camera_ids(user, db)
     return allowed is None or camera_id in allowed
@@ -141,7 +158,7 @@ async def lookup_camera(
     camera_id = int(cam["id"])
     if await run_in_threadpool(_has_access, db, current_user, camera_id):
         return {"exists": True, "camera_id": camera_id, "has_access": True,
-                "camera_name": cam.get("name")}
+                "camera_name": cam.get("name"), **_match_info(cam, body.serial)}
     pending = await run_in_threadpool(_pending, db, current_user.id, camera_id)
     return {"exists": True, "camera_id": camera_id, "has_access": False, "request_pending": pending is not None}
 
