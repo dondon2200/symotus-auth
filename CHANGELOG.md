@@ -22,7 +22,7 @@
 
 ### Added
 - `camera_notify_prefs` 表與 `GET/PUT /admin/notify-prefs`
-- `POST /access-requests/lookup` 有權限時回傳 `matched_by`、`replacement_candidate`、`current_serial`、`ip_address`，供前端辨識換機；沒有權限時回應不變
+- `POST /access-requests/lookup` 有權限時，平台管理員（`symotus_admin`）額外回傳 `matched_by`、`replacement_candidate`、`current_serial`、`ip_address`，供前端辨識換機；其他人與沒有權限時回應不變
 
 ### Removed
 - `/admin/camera-access*`、`/admin/camera-access-all`、`/admin/camera-access-by-user/*`、`/reseller/camera-access*`、`/reseller/cameras/*/access*`、`/reseller/managed-users`

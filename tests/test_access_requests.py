@@ -1,12 +1,15 @@
 """相機存取權限請求（2026-11-23）：查詢、送出、核准、拒絕與可見範圍。"""
 import asyncio
+from datetime import date
 
 import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
-from models import AuditLog, CameraAccessRequest, CameraGrant, GuestGrant, User, UserLineAccount
+from models import (AuditLog, BillingPlanV2, BillingSubscriptionV2, CameraAccessRequest, CameraGrant,
+                    GuestGrant, User, UserLineAccount)
 from permissions.writes import active_grant, ensure_org
+from services.billing_v2 import invalidate_lock_cache
 from tests.perm_helpers import add_user, customer_camera, guest_camera, make_factory, own_camera
 from routers import access_requests as ar
 from services import access_request_notifier as notifier
@@ -30,6 +33,7 @@ def db(monkeypatch):
     monkeypatch.setattr(ar, "_rate_limit", lambda *a, **k: None)
     yield s
     s.close()
+    invalidate_lock_cache()   # 鎖定狀態有 10 秒程序內快取，測試之間不能互相滲透
 
 
 def _user(db, uid, role="end_user"):
@@ -62,6 +66,39 @@ def test_lookup_not_exists(db):
 def test_lookup_has_access_returns_name(db):
     u = _user(db, 1); guest_camera(db, 7, u, "photos_stream")
     r = _lookup(db, u, ip_address="192.168.108.1", port=8181)
+    assert r == {"exists": True, "camera_id": 7, "has_access": True, "camera_name": "北屯工地 A 棟"}
+
+
+def _lock(db, user, camera_id):
+    """讓相機進入暫停鎖定（與 test_billing_v2_lock_gate 的 world 同一套最小資料）。"""
+    plan = BillingPlanV2(name="月", term="monthly", cycle="monthly", price=1)
+    db.add(plan); db.commit()
+    db.add(BillingSubscriptionV2(
+        camera_id=camera_id, camera_name="cam", camera_serial="2025061200099", customer_id=user.id,
+        plan_id=plan.id, plan_name="月", term="monthly", cycle="monthly", price=1,
+        start_date=date(2026, 8, 1), anchor_day=1, term_start=date(2026, 8, 1), status="suspended"))
+    db.commit()
+    invalidate_lock_cache()
+
+
+def test_lookup_non_admin_with_other_serial_gets_only_four_keys(db):
+    """非平台管理員即使有權限、序號不同，也只拿到四個欄位（換機判斷不外流）。"""
+    u = _user(db, 1); guest_camera(db, 7, u, "photos_stream")
+    r = _lookup(db, u, ip_address="192.168.108.1", port=8181, serial="2025061200111")
+    assert r == {"exists": True, "camera_id": 7, "has_access": True, "camera_name": "北屯工地 A 棟"}
+
+
+def test_lookup_non_admin_on_locked_camera_gets_no_serial_or_ip(db):
+    """計費鎖定中的相機，非管理員不得經由查詢拿到序號或 IP（GET /cameras 同樣剝除）。"""
+    u = _user(db, 1); guest_camera(db, 7, u, "photos_stream")
+    _lock(db, _user(db, 2, "reseller"), 7)
+    r = _lookup(db, u, ip_address="192.168.108.1", port=8181, serial="2025061200111")
+    assert r == {"exists": True, "camera_id": 7, "has_access": True, "camera_name": "北屯工地 A 棟"}
+    assert "current_serial" not in r and "ip_address" not in r
+
+
+def test_lookup_admin_ip_match_without_serial_full_response(db):
+    r = _lookup(db, _user(db, 1, "symotus_admin"), ip_address="192.168.108.1", port=8181)
     assert r == {"exists": True, "camera_id": 7, "has_access": True, "camera_name": "北屯工地 A 棟",
                  "matched_by": "ip", "replacement_candidate": False,
                  "current_serial": "2025061200099", "ip_address": "192.168.108.1"}

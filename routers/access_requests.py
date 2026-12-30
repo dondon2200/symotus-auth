@@ -157,8 +157,11 @@ async def lookup_camera(
         return {"exists": False}
     camera_id = int(cam["id"])
     if await run_in_threadpool(_has_access, db, current_user, camera_id):
-        return {"exists": True, "camera_id": camera_id, "has_access": True,
-                "camera_name": cam.get("name"), **_match_info(cam, body.serial)}
+        resp = {"exists": True, "camera_id": camera_id, "has_access": True, "camera_name": cam.get("name")}
+        # 只有平台管理員能換機；計費鎖定相機的 IP 與序號不可經由此端點外流（GET /cameras 同樣剝除）
+        if current_user.role == "symotus_admin":
+            resp.update(_match_info(cam, body.serial))
+        return resp
     pending = await run_in_threadpool(_pending, db, current_user.id, camera_id)
     return {"exists": True, "camera_id": camera_id, "has_access": False, "request_pending": pending is not None}
 
