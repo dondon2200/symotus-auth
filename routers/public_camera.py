@@ -25,67 +25,40 @@ router = APIRouter(prefix="/cameras/public", tags=["public-camera"])
 
 GO2RTC_BASE = "https://user.symotus.com/go2rtc"
 
-# ── go2rtc stream 名稱解析 ────────────────────────────────────────
-# go2rtc 的 stream 名稱不是固定 cam<IP第三段>：LAN 相機（192.168.N.1）才命名成 cam<N>；
-# 公網 IP 相機是流水號（cam1=110.25.96.4、cam2=110.25.96.15…）跟 IP 無關。
-# 硬推 cam<第三段> 會對公網 IP 相機算出不存在的串流（110.25.96.15 → cam96 → 404），
-# 分享連結因此永遠播不出畫面。改由 go2rtc 設定的 source host 反查，與前端 pickStreamName 同一套規則。
-import re as _re
-
-_STREAM_RE = _re.compile(r"^\s*(cam\w+):\s*rtsp://([0-9.]+)", _re.MULTILINE)
-_stream_map_cache: tuple[list[tuple[str, str]], float] | None = None  # ([(name, host)], expires_at)
-_STREAM_MAP_TTL = 60.0
+# ── 即時單張畫面 ────────────────────────────────────────────────
+# go2rtc 的網址要帶通行證（Camera Backend 核發，10 分鐘有效）。串流名稱在通行證裡，
+# 不再由相機 IP 反查；/go2rtc/api/config 之後會關掉。
+_MIN_FRAME_BYTES = 1024  # 有效幀為數十 KB；相機關機時 go2rtc 約 5 秒後回 200 空 body
 
 
-async def _get_stream_map() -> list[tuple[str, str]]:
-    """抓 go2rtc /api/config 解析出 [(stream 名稱, source host)]，快取 60 秒。抓不到回空 list。"""
-    global _stream_map_cache
-    now = _time.time()
-    if _stream_map_cache and _stream_map_cache[1] > now:
-        return _stream_map_cache[0]
+async def fetch_live_frame(ticket_query: str) -> bytes | None:
+    """拿通行證抓一張即時畫面；沒有畫面（關機、通行證無效）回 None。"""
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.get(f"{GO2RTC_BASE}/api/frame.jpeg?{ticket_query}")
+    except httpx.HTTPError:
+        return None
+    if resp.status_code != 200 or len(resp.content) <= _MIN_FRAME_BYTES:
+        return None
+    return resp.content
+
+
+async def _platform_live_ticket(camera_id: int) -> str | None:
+    """用平台 token 向 Camera Backend 拿通行證。呼叫前要先確認過權限（簽章或 require_perm）。"""
+    admin_tok = await _get_admin_camera_token()
+    if not admin_tok:
+        return None
     try:
         async with httpx.AsyncClient(timeout=8) as client:
-            resp = await client.get(f"{GO2RTC_BASE}/api/config")
-        pairs = _STREAM_RE.findall(resp.text) if resp.status_code == 200 else []
-    except Exception:
-        pairs = []
-    if pairs:  # 抓失敗不覆蓋既有快取，免得一次網路抖動就讓所有相機退回硬推
-        _stream_map_cache = (pairs, now + _STREAM_MAP_TTL)
-    return pairs or (_stream_map_cache[0] if _stream_map_cache else [])
-
-
-def _pick_stream_name(ip: str, pairs: list[tuple[str, str]]) -> str:
-    """由相機 IP 對應 go2rtc stream 名稱：
-    1) source host 完全相符（含公網 IP 相機，如 110.25.96.15 → cam2）
-    2) 同 /24 子網且唯一相符（LAN 相機 device .100 對到 NVR .1 的 cam<N>）
-    3) 退路：cam<IP第三段>（go2rtc 設定抓不到時的舊慣例）
-    """
-    if not ip:
-        return ""
-    for name, host in pairs:
-        if host == ip:
-            return name
-    sub24 = lambda x: ".".join(x.split(".")[:3])
-    matches = [name for name, host in pairs if sub24(host) == sub24(ip)]
-    if len(matches) == 1:
-        return matches[0]
-    octets = ip.split(".")
-    return f"cam{octets[2]}" if len(octets) >= 3 else ""
-
-
-async def resolve_stream_name(ip: str) -> str:
-    return _pick_stream_name(ip, await _get_stream_map())
-
-
-async def _stream_is_live(stream_name: str) -> bool:
-    """go2rtc 是 on-demand 拉流，producers/bytes_recv 不可靠；改抓一張 frame.jpeg，
-    有效幀為數十 KB，裝置關機則約 5 秒後回 200 空 body。"""
-    try:
-        async with httpx.AsyncClient(timeout=12) as client:
-            resp = await client.get(f"{GO2RTC_BASE}/api/frame.jpeg", params={"src": stream_name})
-        return resp.status_code == 200 and len(resp.content) > 1024
-    except Exception:
-        return False
+            resp = await client.get(
+                f"{CAMERA_BACKEND_URL}/api/cameras/{camera_id}/live-ticket",
+                headers={"Authorization": f"Bearer {admin_tok}"},
+            )
+    except httpx.HTTPError:
+        return None
+    if resp.status_code != 200:
+        return None
+    return resp.json().get("query") or None
 
 
 def _live_frame_sig(camera_id: int, exp: int) -> str:
@@ -458,36 +431,15 @@ async def live_camera_frame(camera_id: int, exp: int = 0, sig: str = "", db: Ses
     # 計費 v2：簽章網址不帶身分，鎖定期間一律擋（含鎖定前已簽發、30 分鐘內未過期的網址）
     if camera_id in await run_in_threadpool(locked_camera_ids, db):
         raise HTTPException(403, detail={"code": "CAMERA_LOCKED", "message": "此相機服務已停用"})
-    # 查 camera ip 推導 stream name
-    import httpx as _httpx
-    from models import User
-
-    # 用 admin token 查 camera ip
-    admin_tok = await _get_admin_camera_token()
-
-    stream_name = None
-    if admin_tok:
-        async with _httpx.AsyncClient(timeout=8) as cl:
-            cr = await cl.get(f"{CAMERA_BACKEND_URL}/api/cameras/{camera_id}",
-                headers={"Authorization": f"Bearer {admin_tok}"})
-        if cr.status_code == 200:
-            info = cr.json(); basic = info.get("basic_info", info)
-            ip = basic.get("ip_address", "")
-            # 同上：公網 IP 相機不能硬推 cam<第三段>，否則 LINE 即時截圖也會抓到不存在的串流
-            stream_name = await resolve_stream_name(ip) or None
-    
-    if not stream_name:
+    ticket = await _platform_live_ticket(camera_id)
+    if not ticket:
         raise HTTPException(404, "找不到串流")
-    
-    # 從 go2rtc 取即時截圖
-    async with _httpx.AsyncClient(timeout=15) as cl:
-        gr = await cl.get(f"{GO2RTC_BASE}/api/frame.jpeg", params={"src": stream_name})
-    
-    if gr.status_code != 200 or not gr.content:
+    frame = await fetch_live_frame(ticket)
+    if not frame:
         raise HTTPException(503, "相機目前無串流")
-    
+
     return Response(
-        content=gr.content,
+        content=frame,
         media_type="image/jpeg",
-        headers={"Cache-Control": "no-cache", "Content-Length": str(len(gr.content))}
+        headers={"Cache-Control": "no-cache", "Content-Length": str(len(frame))}
     )

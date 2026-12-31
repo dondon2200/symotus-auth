@@ -18,8 +18,11 @@ def feature_to_action(feature: str) -> str:
 
 
 def action_for_proxy(method: str, path: str) -> str:
-    """通用 proxy 的請求對應到哪個動作。讀取一律 view，只有縮時任務清單（含下載連結）算 download。"""
+    """通用 proxy 的請求對應到哪個動作。讀取一律 view，例外兩條：
+    縮時任務清單（含下載連結）算 download；即時影像通行證（live-ticket）算 stream。"""
     if method in ("GET", "HEAD"):
         first = (path or "").split("/")[0].lower()
+        if first == "live-ticket":
+            return "stream"
         return "download" if first.startswith("timelapse-jobs") else "view"
     return feature_to_action(feature_for_write(path))

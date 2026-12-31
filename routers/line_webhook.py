@@ -292,8 +292,6 @@ async def _rehost_image_for_line(photo_url: str) -> str | None:
         return None
 
 # ── 截圖處理 ─────────────────────────────────────────────────────────────────
-GO2RTC_BASE = "https://user.symotus.com/go2rtc"
-
 async def get_and_push_snapshot(line_user_id: str, camera_id: int, auth_token: str, date: str = ""):
     """取相機即時截圖（go2rtc）或指定日期/最新 NAS 照片 → 推送 LINE 圖片訊息"""
     from routers.public_camera import _store_temp_image, _temp_image_cache
@@ -323,39 +321,26 @@ async def get_and_push_snapshot(line_user_id: str, camera_id: int, auth_token: s
         ])
         return
 
-    # 沒指定日期：先查 camera 的 ip 以取得 stream_name（即時串流）
-    stream_name = None
+    # 沒指定日期：先試即時畫面。通行證走自己的 proxy 拿（檢查「即時畫面」權限）；
+    # 沒有權限或相機沒在送畫面就退回 NAS 最新照片。
+    from routers.public_camera import _live_frame_sig, fetch_live_frame
     try:
-        async with httpx.AsyncClient(timeout=8) as cl:
-            cr = await cl.get(f"{AUTH_SERVICE_URL}/cameras/{camera_id}", headers=h)
-        if cr.is_success:
-            info = cr.json(); basic = info.get("basic_info", info)
-            ip = basic.get("ip_address","")
-            if ip and len(ip.split(".")) >= 3:
-                stream_name = f"cam{ip.split('.')[2]}"
+        async with httpx.AsyncClient(timeout=10) as cl:
+            tr = await cl.get(f"{AUTH_SERVICE_URL}/cameras/{camera_id}/live-ticket", headers=h)
+        ticket = tr.json().get("query") if tr.is_success else None
+        # 先確認真的有畫面才送 LINE
+        if ticket and await fetch_live_frame(ticket):
+            FRONTEND_URL = os.getenv("FRONTEND_URL", "https://user.symotus.com")
+            # F-4：以簽章 URL 提供 live-frame（30 分鐘有效），LINE 可抓圖但外部無法以 camera_id 枚舉
+            _exp = int(_time.time()) + 1800
+            _sig = _live_frame_sig(camera_id, _exp)
+            public_url = f"{FRONTEND_URL}/auth-api/cameras/public/live-frame/{camera_id}?exp={_exp}&sig={_sig}"
+            await line_push(line_user_id, [
+                {"type": "image", "originalContentUrl": public_url, "previewImageUrl": public_url}
+            ])
+            return
     except Exception:
-        pass
-
-    # 用 live-frame proxy 端點（直接 proxy go2rtc，不用 temp cache）
-    if stream_name:
-        FRONTEND_URL = os.getenv("FRONTEND_URL", "https://user.symotus.com")
-        # F-4：以簽章 URL 提供 live-frame（30 分鐘有效），LINE 可抓圖但外部無法以 camera_id 枚舉
-        from routers.public_camera import _live_frame_sig
-        import time as _t
-        _exp = int(_t.time()) + 1800
-        _sig = _live_frame_sig(camera_id, _exp)
-        public_url = f"{FRONTEND_URL}/auth-api/cameras/public/live-frame/{camera_id}?exp={_exp}&sig={_sig}"
-        try:
-            # 先驗證 go2rtc 有串流才送 LINE
-            async with httpx.AsyncClient(timeout=8) as cl:
-                test = await cl.get(f"{GO2RTC_BASE}/api/frame.jpeg?src={stream_name}")
-            if test.status_code == 200 and test.content:
-                await line_push(line_user_id, [
-                    {"type": "image", "originalContentUrl": public_url, "previewImageUrl": public_url}
-                ])
-                return
-        except Exception:
-            pass  # fallback to NAS
+        pass  # 退回 NAS
 
     h = {"Authorization": f"Bearer {auth_token}"}
     # 1. 查 NAS 最新照片

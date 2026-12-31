@@ -57,6 +57,8 @@ def env(monkeypatch):
 def test_action_mapping():
     assert action_for_proxy("GET", "timesnap") == "view"
     assert action_for_proxy("GET", "timelapse-jobs") == "download"
+    assert action_for_proxy("GET", "live-ticket") == "stream"   # 只有預覽權限的人拿不到即時影像通行證
+    assert action_for_proxy("POST", "replace-device/live-ticket") == "device"
     assert action_for_proxy("PUT", "timesnap") == "settings"
     assert action_for_proxy("PUT", "") == "settings"           # 改名
     assert action_for_proxy("POST", "ptz/left") == "control"
