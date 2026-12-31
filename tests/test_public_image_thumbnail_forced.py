@@ -1,7 +1,7 @@
 """公開連結 /image 代理：路徑必須屬於本邀請相機，且僅轉發白名單參數。
 
 - thumbnail 由呼叫端決定、預設 true（2026-08-14 產品決議：相簿放大檢視顯示原圖）。
-- path 須落在本機 serial 目錄下：分享者名下多台相機共用同一顆 granter token，
+- path 須是本相機的照片：分享者名下多台相機共用同一顆 granter token，
   未驗歸屬則任一公開連結可讀取該帳號其他相機的照片（2026-08-14 實測成立）。
 """
 import asyncio
@@ -10,6 +10,7 @@ from fastapi.responses import Response
 from fastapi import HTTPException
 
 import routers.public_camera as public_mod
+from services import camera_photos
 from routers.public_camera import get_public_nas_image
 
 SERIAL = "2025061200005"
@@ -40,17 +41,13 @@ async def _fake_stream(url, *, headers, params):
 @pytest.fixture(autouse=True)
 def _fakes(monkeypatch):
     captured.clear()
-    public_mod._serial_cache.clear()
-    public_mod._base_path_cache.clear()
     async def fake_get_public_cam(token, db):
         return (FakeInv(), "tok")
-    async def fake_serial(camera_id, cam_token):
-        return SERIAL
     monkeypatch.setattr(public_mod, "_get_public_cam", fake_get_public_cam)
-    async def fake_listing_base(camera_id, cam_token):
-        return f"/homes/firmness/{SERIAL}"
-    monkeypatch.setattr(public_mod, "_camera_serial", fake_serial)
-    monkeypatch.setattr(public_mod, "_listing_base_path", fake_listing_base)
+    async def fake_find(cam_token, camera_id, path):
+        assert camera_id == FakeInv.camera_id
+        return "" if path.startswith(f"/homes/firmness/{SERIAL}/") else None
+    monkeypatch.setattr(camera_photos, "find_photo", fake_find)
     monkeypatch.setattr(public_mod, "stream_image", _fake_stream)
 
 
@@ -102,48 +99,22 @@ def test_missing_path_rejected():
     assert e.value.status_code == 400
 
 
-# ── 非 serial 版型（2026-08-21）───────────────────────────────────────────
-# 部分帳號的照片不在 /homes/firmness/{serial}/ 下（實測 camera_id=4 在
-# /homes/james/ipcam/），且有相機用 granter token 查不到 serial。
-# 只認 serial 版型會讓這些相機的公開連結每張圖都 403 → 縮時完全播不出來。
-
-def test_non_serial_layout_allowed(monkeypatch):
-    async def no_serial(camera_id, cam_token):
-        return ""
-    async def listing_base(camera_id, cam_token):
-        return "/homes/james/ipcam"
-    monkeypatch.setattr(public_mod, "_camera_serial", no_serial)
-    monkeypatch.setattr(public_mod, "_listing_base_path", listing_base)
-    req = FakeRequest({"path": "/homes/james/ipcam/10_03_40_020.jpg"})
-    asyncio.run(get_public_nas_image(token="x", request=req, db=FakeDb()))
-    assert captured["params"]["path"] == "/homes/james/ipcam/10_03_40_020.jpg"
+def test_signature_forwarded(monkeypatch):
+    """清單給的期限與簽章要原樣轉給 Camera Backend。"""
+    async def signed(cam_token, camera_id, path):
+        return "/api/camera/nas/image?path=x&thumbnail=true&exp=99&sig=abc"
+    monkeypatch.setattr(camera_photos, "find_photo", signed)
+    asyncio.run(get_public_nas_image(token="x", request=FakeRequest({"path": _own()}), db=FakeDb()))
+    assert captured["params"] == {"path": _own(), "thumbnail": "true", "exp": "99", "sig": "abc"}
 
 
-def test_non_serial_layout_other_folder_forbidden(monkeypatch):
-    async def no_serial(camera_id, cam_token):
-        return ""
-    async def listing_base(camera_id, cam_token):
-        return "/homes/james/ipcam"
-    monkeypatch.setattr(public_mod, "_camera_serial", no_serial)
-    monkeypatch.setattr(public_mod, "_listing_base_path", listing_base)
-    req = FakeRequest({"path": "/homes/james/other/10_03_40_020.jpg"})
+def test_unverifiable_returns_503(monkeypatch):
+    """清單讀不到是後端/網路問題，不是越權——回 503，前端才不會顯示成連結無效。"""
+    async def down(cam_token, camera_id, path):
+        raise camera_photos.PhotosUnavailable()
+    monkeypatch.setattr(camera_photos, "find_photo", down)
     with pytest.raises(HTTPException) as e:
-        asyncio.run(get_public_nas_image(token="x", request=req, db=FakeDb()))
-    assert e.value.status_code == 403
-    assert captured == {}
-
-
-def test_unresolvable_base_returns_503(monkeypatch):
-    """判不出根目錄是後端/網路問題，不是越權——回 503，前端才不會顯示成連結無效。"""
-    async def no_serial(camera_id, cam_token):
-        return ""
-    async def no_base(camera_id, cam_token):
-        return ""
-    monkeypatch.setattr(public_mod, "_camera_serial", no_serial)
-    monkeypatch.setattr(public_mod, "_listing_base_path", no_base)
-    req = FakeRequest({"path": "/homes/james/ipcam/a.jpg"})
-    with pytest.raises(HTTPException) as e:
-        asyncio.run(get_public_nas_image(token="x", request=req, db=FakeDb()))
+        asyncio.run(get_public_nas_image(token="x", request=FakeRequest({"path": _own()}), db=FakeDb()))
     assert e.value.status_code == 503
     assert captured == {}
 

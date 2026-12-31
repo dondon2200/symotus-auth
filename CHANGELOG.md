@@ -30,6 +30,9 @@
 - `/admin/migrate/*`（改由 Alembic）、`POST /cameras/{id}/prepare-timelapse`（沒有呼叫者）
 
 ### Fixed
+- 換過機的相機看不到舊機照片：照片清單、公開分享、打包下載、LINE 截圖改用 Camera Backend 的 `GET /api/cameras/{id}/photos`（`services/camera_photos.py`），不再用現任序號組資料夾路徑
+- 單張照片的權限改看拍攝當下屬於哪台相機：同一台機器先後裝在不同相機時，不會讀到別台相機的照片
+- 照片讀不到時回 503，不再回 0 張；打包下載會把讀不到的日期列進失敗清單，檔名改為 `photos_camera{id}_…`
 - `init_admin.py` 建立的第一個管理員沒有所屬組織，登入後看不到任何東西
 - 同一請求同時送達多次時只生效一次：分享連結註冊名額、存取申請與核准／拒絕、縮時完成通知、refresh token 換發、Drive 續傳（`tests/test_concurrent_requests.py`，需 `TEST_PG_URL`）
 - 重新產生分享連結時，不再沿用已過期的舊連結

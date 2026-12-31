@@ -1,8 +1,6 @@
 """相機影像：縮圖、即時畫面網址、NAS 照片列表與下載、照片打包。"""
-import asyncio
 import os
 import time as _time
-from datetime import datetime
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -17,9 +15,9 @@ from permissions.actions import feature_to_action
 from permissions.engine import visible_camera_ids
 from permissions.gate import require_perm
 from permissions.scope import (
-    nas_path_is_safe, platform_camera_token, resolve_serial, serial_from_path,
+    nas_path_is_safe, platform_camera_token, resolve_serial_cameras, serial_from_path,
 )
-from services import camera_backend
+from services import camera_backend, camera_photos
 from services.billing_v2 import assert_camera_unlocked, locked_camera_ids
 from services.image_proxy import stream_image
 
@@ -112,10 +110,7 @@ async def nas_images(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """NAS 照片列表 proxy
-    照片按日期存在子資料夾 /homes/firmness/{serial}/YYYY-MM-DD/
-    用 asyncio.gather 並行查詢所有日期資料夾，速度快
-    """
+    """相機照片列表 proxy：換過機的相機含歷任機器的照片。"""
     # 只轉發這幾個參數：folder_path 之類的路徑參數不可由使用者指定（平台 token 讀得到所有相機的資料夾）
     params = {k: v for k, v in request.query_params.items()
               if k in ("camera_id", "limit", "offset", "start_time", "end_time")}
@@ -127,34 +122,17 @@ async def nas_images(
 
 
 async def list_nas_images_backend(cam_token: str, camera_id, params: dict):
-    """共用 NAS 照片列表核心：解析 serial → 掃日期資料夾 → 分頁蒐集照片。
-    供登入版 /cameras/nas/images 與公開分享 /cameras/public/{token}/images 共用；
-    權限與 token 由呼叫端負責，camera_id 必須由呼叫端決定（公開端點強制取自邀請）。"""
-    from datetime import timedelta
+    """共用照片列表核心，供登入版 /cameras/nas/images 與公開分享 /cameras/public/{token}/images 共用；
+    權限與 token 由呼叫端負責，camera_id 必須由呼叫端決定（公開端點強制取自邀請）。
 
+    照片由 Camera Backend 依換機紀錄合併歷任機器（services/camera_photos.py）。
+    start_time／end_time 只取日期部分；讀不到照片時回錯誤狀態碼，不回 0 張。"""
     limit = int(params.get("limit", 30))
     offset = int(params.get("offset", 0))
-    start_time = params.get("start_time")
-    end_time = params.get("end_time")
 
     async with httpx.AsyncClient(timeout=30) as client:
-        # 1. 取得 device_serial_id
-        serial = None
-        if camera_id:
-            cam_resp = await client.get(
-                f"{camera_backend.CAMERA_BACKEND_URL}/api/cameras/{camera_id}",
-                headers={"Authorization": f"Bearer {cam_token}"},
-            )
-            if cam_resp.status_code == 200:
-                cam_data = cam_resp.json()
-                basic = cam_data.get("basic_info", cam_data)
-                serial = (
-                    basic.get("device_serial_id") or
-                    basic.get("serial_id") or
-                    basic.get("serial")
-                )
-
-        if not serial:
+        if not camera_id:
+            # 沒指定相機（只開放給平台成員）：照舊回 Camera Backend 的預設目錄
             resp = await client.get(
                 f"{camera_backend.CAMERA_BACKEND_URL}/api/camera/nas/images",
                 headers={"Authorization": f"Bearer {cam_token}"},
@@ -165,132 +143,38 @@ async def list_nas_images_backend(cam_token: str, camera_id, params: dict):
             except Exception:
                 return JSONResponse(status_code=resp.status_code, content={"detail": resp.text})
 
-        base_path = f"/homes/firmness/{serial}"
-
-        # 2. 產生日期列表（最新在前）
-        now = datetime.utcnow()
-        if end_time:
-            try:
-                end_dt = datetime.fromisoformat(end_time.replace("T", " ").split(".")[0]).date()
-            except Exception:
-                end_dt = now.date()
+        start = camera_photos.day_of(params.get("start_time"))
+        end = camera_photos.day_of(params.get("end_time"))
+        if start and end and start > end:
+            data: dict = {}
         else:
-            end_dt = now.date()
-
-        if start_time:
             try:
-                start_dt = datetime.fromisoformat(start_time.replace("T", " ").split(".")[0]).date()
-            except Exception:
-                start_dt = end_dt - timedelta(days=30)
-        else:
-            start_dt = end_dt - timedelta(days=365)  # 預設查一年
+                resp = await camera_photos.get_photos(client, cam_token, int(camera_id),
+                                                      start=start, end=end, limit=limit, offset=offset)
+            except camera_photos.PhotosUnavailable:
+                raise HTTPException(503, "暫時讀不到照片，請稍後再試")
+            if resp.status_code != 200:
+                try:
+                    return JSONResponse(status_code=resp.status_code, content=resp.json())
+                except ValueError:
+                    return JSONResponse(status_code=resp.status_code, content={"detail": resp.text})
+            data = resp.json().get("data") or {}
 
-        date_list = []
-        cur = end_dt
-        while cur >= start_dt and len(date_list) < 400:
-            date_list.append(cur.strftime("%Y-%m-%d"))
-            cur -= timedelta(days=1)
-
-        # 3. 並行查所有日期資料夾的 total
-        async def get_folder_total(date_str: str):
-            try:
-                r = await client.get(
-                    f"{camera_backend.CAMERA_BACKEND_URL}/api/camera/nas/images",
-                    headers={"Authorization": f"Bearer {cam_token}"},
-                    params={
-                        "camera_id": camera_id,
-                        "folder_path": f"{base_path}/{date_str}",
-                        "limit": 1,
-                        "offset": 0,
-                    },
-                )
-                if r.status_code == 200:
-                    total = r.json().get("data", {}).get("total", 0)
-                    return (date_str, total)
-            except Exception:
-                pass
-            return (date_str, 0)
-
-        sem = asyncio.Semaphore(10)  # 最多同時 10 個請求，避免 OOM
-        async def get_folder_total_safe(date_str: str):
-            async with sem:
-                return await get_folder_total(date_str)
-        results = await asyncio.gather(*[get_folder_total_safe(d) for d in date_list])
-        folder_totals = {d: t for d, t in results if t > 0}
-        active_dates = [d for d in date_list if folder_totals.get(d, 0) > 0]
-        total_count = sum(folder_totals.values())
-
-        # 4. 根據 offset/limit 取照片
-        # Camera Backend 每次最多回傳 30 筆，超過會回 0，需分批取
-        CAM_MAX = 30
-        collected = []
-        skipped = 0
-        for date_str in active_dates:
-            folder_total = folder_totals[date_str]
-            if skipped + folder_total <= offset:
-                skipped += folder_total
-                continue
-            folder_offset = offset - skipped if skipped < offset else 0
-            need = limit - len(collected)
-            # 分批取，每批最多 CAM_MAX 筆
-            while need > 0:
-                chunk = min(need, CAM_MAX)
-                r = await client.get(
-                    f"{camera_backend.CAMERA_BACKEND_URL}/api/camera/nas/images",
-                    headers={"Authorization": f"Bearer {cam_token}"},
-                    params={
-                        "camera_id": camera_id,
-                        "folder_path": f"{base_path}/{date_str}",
-                        "limit": chunk,
-                        "offset": folder_offset,
-                    },
-                )
-                if r.status_code != 200:
-                    break
-                files = r.json().get("data", {}).get("files", [])
-                if not files:
-                    break
-                for f in files:
-                    f["date"] = date_str
-                    # 從 image_url 解析時間（檔名格式通常為 HHMMSS.jpg）
-                    if "image_url" in f and not f.get("taken_at"):
-                        try:
-                            import re as _re
-                            img = f["image_url"]
-                            # 嘗試從路徑或 query string 中取出 6 位數字
-                            m = _re.search(r"[/=](\d{6})\.jpe?g", img, _re.IGNORECASE)
-                            if not m:
-                                m = _re.search(r"(\d{6})\.jpe?g", img, _re.IGNORECASE)
-                            if m:
-                                t = m.group(1)
-                                hh, mm, ss = int(t[0:2]), int(t[2:4]), int(t[4:6])
-                                if hh < 24 and mm < 60 and ss < 60:
-                                    f["taken_at"] = f"{date_str}T{t[0:2]}:{t[2:4]}:{t[4:6]}"
-                        except Exception:
-                            pass
-                collected.extend(files)
-                folder_offset += len(files)
-                need -= len(files)
-                if len(files) < chunk:
-                    break  # 該日資料夾已取完
-            skipped += folder_total
-            if len(collected) >= limit:
-                break
-
-        return JSONResponse(status_code=200, content={
-            "success": True,
-            "data": {
-                "files": collected[:limit],
-                "total": total_count,
-                "returned": len(collected[:limit]),
-                "offset": offset,
-                "limit": limit,
-            },
-            "debug": {
-                "folder_path": base_path,
-                "date_folders_found": active_dates,
-            }
-        })
+    files = data.get("files") or []
+    for f in files:
+        f["date"] = str(f.get("taken_at") or "")[:10]
+    return JSONResponse(status_code=200, content={
+        "success": True,
+        "data": {
+            "files": files,
+            "total": data.get("total") or 0,
+            "returned": len(files),
+            "offset": offset,
+            "limit": limit,
+        },
+        # 有照片的日期（新到舊），不受分頁影響；欄位名沿用舊版，前端照這個取
+        "debug": {"date_folders_found": [d["date"] for d in data.get("days") or []]},
+    })
 
 
 def _nas_image_request(request: Request) -> tuple:
@@ -313,6 +197,18 @@ def _nas_image_request(request: Request) -> tuple:
     return serial, is_thumb, params
 
 
+async def _photo_owner(cam_token: str, cam_ids: list, path: str) -> tuple:
+    """在候選相機裡找出這張照片屬於哪一台，回 (camera_id, 簽章參數)；都不是回 404。"""
+    for cid in cam_ids:
+        try:
+            url = await camera_photos.find_photo(cam_token, cid, path)
+        except camera_photos.PhotosUnavailable:
+            raise HTTPException(503, "暫時無法驗證圖片路徑，請稍後再試")
+        if url is not None:
+            return cid, camera_photos.signed_params(url)
+    raise HTTPException(404, "相機不存在")
+
+
 @router.get("/nas/image")
 async def nas_image(
     request: Request,
@@ -327,9 +223,14 @@ async def nas_image(
         if await run_in_threadpool(visible_camera_ids, db, current_user) is not None:
             raise HTTPException(404, "相機不存在")
     else:
-        cam_id = await resolve_serial(db, serial)
-        if cam_id is None:
+        cam_ids = await resolve_serial_cameras(db, serial)
+        if not cam_ids:
             raise HTTPException(404, "相機不存在")
+        cam_id = cam_ids[0]
+        if len(cam_ids) > 1 and await run_in_threadpool(visible_camera_ids, db, current_user) is not None:
+            # 這台機器在多台相機用過：照片屬於哪一台，要看拍攝當下它裝在哪裡
+            cam_id, signed = await _photo_owner(await platform_camera_token(db), cam_ids, params["path"])
+            params.update(signed)
         await run_in_threadpool(require_perm, db, current_user, "view" if is_thumb else "download", cam_id)
     cam_token = await platform_camera_token(db)
     await run_in_threadpool(db.close)   # 傳圖期間不佔用資料庫連線
@@ -343,17 +244,18 @@ async def nas_image(
 PHOTO_ARCHIVE_URL_TTL = 300
 
 
-async def camera_serial_for_archive(cam_token: str, camera_id: int) -> str:
-    async with httpx.AsyncClient(timeout=15) as client:
-        r = await client.get(
-            f"{camera_backend.CAMERA_BACKEND_URL}/api/cameras/{camera_id}",
-            headers={"Authorization": f"Bearer {cam_token}"},
-        )
-    if r.status_code != 200:
-        return ""
-    data = r.json()
-    basic = data.get("basic_info", data)
-    return str(basic.get("device_serial_id") or basic.get("serial_id") or basic.get("serial") or "")
+async def check_archive_camera(cam_token: str, camera_id: int, day: str) -> None:
+    """打包前先確認照片讀得到：相機不存在回 404，儲存空間讀不到回 503（不要給人一包空的 zip）。"""
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            r = await camera_photos.get_photos(client, cam_token, camera_id, start=day, end=day, limit=1)
+        status = r.status_code
+    except camera_photos.PhotosUnavailable:
+        status = 503
+    if status == 404:
+        raise HTTPException(404, detail={"code": "ARCHIVE_NO_SERIAL", "message": "找不到這台相機的照片資料夾"})
+    if status != 200:
+        raise HTTPException(503, detail={"code": "ARCHIVE_UNAVAILABLE", "message": "暫時讀不到照片，請稍後再試"})
 
 
 @router.post("/{camera_id:int}/photo-archive")
@@ -388,8 +290,7 @@ async def create_photo_archive_link(
     await run_in_threadpool(check)
 
     cam_token = await resolve_nas_token(db, current_user, camera_id, "photos.download")
-    if not await camera_serial_for_archive(cam_token, camera_id):
-        raise HTTPException(404, detail={"code": "ARCHIVE_NO_SERIAL", "message": "找不到這台相機的照片資料夾"})
+    await check_archive_camera(cam_token, camera_id, days[0])
     # 下載是瀏覽器直接開網址，那一步的 429 前端接不到；在這裡先擋，畫面才有提示
     if photo_archive_busy():
         raise HTTPException(429, detail={"code": "ARCHIVE_BUSY", "message": "目前有其他人在打包下載，請稍後再試"})

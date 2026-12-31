@@ -47,8 +47,8 @@ def _patch(monkeypatch):
     monkeypatch.setattr(camera_backend, "get_camera_backend_token", _tok)
 
     async def _serial(db, serial):
-        return SERIALS.get(serial)
-    monkeypatch.setattr(camera_media, "resolve_serial", _serial)
+        return [SERIALS[serial]] if serial in SERIALS else []
+    monkeypatch.setattr(camera_media, "resolve_serial_cameras", _serial)
 
     async def _stream(url, *, headers, params):
         from fastapi.responses import Response

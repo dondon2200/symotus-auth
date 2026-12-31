@@ -3,7 +3,6 @@
 用於「有連結即可看串流＋縮時預覽」的分享功能
 """
 import httpx
-import json as _json
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
@@ -15,6 +14,7 @@ from models import User, CameraInvitation
 from services.camera_backend import get_camera_backend_token, _get_admin_camera_token, CAMERA_BACKEND_URL
 from share_guard import shareable_level
 from services.billing_v2 import locked_camera_ids
+from services import camera_photos
 from services.image_proxy import stream_image
 from permissions.scope import nas_path_is_safe
 
@@ -135,7 +135,7 @@ async def get_public_timesnap(token: str, db: Session = Depends(get_db)):
 
 @router.get("/{token}/images")
 async def get_public_nas_images(token: str, request: Request, db: Session = Depends(get_db)):
-    """公開相簿/縮時預覽列表：走與登入版相同的列表核心（serial 解析＋日期資料夾掃描）。
+    """公開相簿/縮時預覽列表：走與登入版相同的列表核心。
     camera_id 一律強制取自邀請（client 不可指定其他相機）；僅放行分頁與日期區間參數。
     緣由：nas/image（單數）不支援目錄列表，舊版以 timesnap.serial 拼路徑的做法從未生效。"""
     from routers.camera_media import list_nas_images_backend
@@ -148,91 +148,14 @@ async def get_public_nas_images(token: str, request: Request, db: Session = Depe
     return await list_nas_images_backend(cam_token, str(inv.camera_id), params)
 
 
-# 相機照片根目錄快取（camera_id → (base_path, expires_at)）：/image 每張都要驗路徑歸屬，
-# 不快取就等於每張圖多一次 Camera Backend 查詢（見 2026-08-14 連線池耗盡事故）。
-#
-# 2026-08-21：原本只認 /homes/firmness/{serial}/ 這一種版型，但實際 NAS 版型因帳號而異
-# （例：camera_id=4 的照片在 /homes/james/ipcam/），且部分相機用 granter token 查
-# /api/cameras/{id} 拿不到 serial —— 兩種情況都讓公開頁每一張圖 403，「僅預覽觀看」
-# 分享連結因此全部播不出畫面。改成直接問列表核心「這台相機的照片在哪個資料夾」，
-# 與 /images 端點回給前端的路徑同源，杜絕版型假設。
-_SERIAL_TTL = 300.0
-_serial_cache: dict[int, tuple[str, float]] = {}          # 舊名保留：其他模組/測試沿用
-_base_path_cache: dict[int, tuple[str, float]] = {}
-
-
-async def _camera_serial(camera_id: int, cam_token: str) -> str:
-    now = _time.monotonic()
-    hit = _serial_cache.get(camera_id)
-    if hit and hit[1] > now:
-        return hit[0]
-    async with httpx.AsyncClient(timeout=10) as client:
-        resp = await client.get(
-            f"{CAMERA_BACKEND_URL}/api/cameras/{camera_id}",
-            headers={"Authorization": f"Bearer {cam_token}"},
-        )
-    if resp.status_code != 200:
-        return ""
-    basic = resp.json().get("basic_info", resp.json())
-    serial = basic.get("device_serial_id") or basic.get("serial_id") or basic.get("serial") or ""
-    if serial:
-        _serial_cache[camera_id] = (serial, now + _SERIAL_TTL)
-    return serial
-
-
-def _json_of(resp) -> dict:
-    """列表核心回的是 JSONResponse（body 為 bytes），也可能是 dict。"""
-    if isinstance(resp, dict):
-        return resp
-    body = getattr(resp, "body", None)
-    if body is None:
-        return {}
-    try:
-        return _json.loads(body)
-    except Exception:
-        return {}
-
-
-async def _listing_base_path(camera_id: int, cam_token: str) -> str:
-    """問列表核心「這台相機的照片放在哪」，回 debug.folder_path（無尾斜線）。
-    serial 版型會回 /homes/firmness/{serial}；其餘版型由 Camera Backend 決定。"""
-    now = _time.monotonic()
-    hit = _base_path_cache.get(camera_id)
-    if hit and hit[1] > now:
-        return hit[0]
-    from routers.camera_media import list_nas_images_backend
-    try:
-        data = _json_of(await list_nas_images_backend(cam_token, str(camera_id), {"limit": "1"}))
-        base = ((data.get("debug") or {}).get("folder_path") or "").rstrip("/")
-    except Exception:
-        base = ""
-    if base:
-        _base_path_cache[camera_id] = (base, now + _SERIAL_TTL)
-    return base
-
-
-async def _path_belongs_to_camera(camera_id: int, cam_token: str, path: str) -> tuple[bool, bool]:
-    """(是否屬於本相機, 是否能判定)。
-
-    先用 serial 版型快速判斷（便宜、命中率高）；不符再問列表核心要實際根目錄，
-    避免把版型不同或 serial 查不到的相機一律當成越權。"""
-    serial = await _camera_serial(camera_id, cam_token)
-    if serial and path.startswith(f"/homes/firmness/{serial}/"):
-        return True, True
-    base = await _listing_base_path(camera_id, cam_token)
-    if not base:
-        return False, False
-    return path.startswith(f"{base}/"), True
-
-
 @router.get("/{token}/image")
 async def get_public_nas_image(token: str, request: Request, db: Session = Depends(get_db)):
     """代理 NAS 圖片（公開縮時預覽與相簿放大檢視用）。
     只轉發白名單參數（path/thumbnail/limit），其餘來路參數一律丟棄。
 
-    path 必須落在本邀請相機自己的照片根目錄下（2026-08-14 補洞：分享者名下有多台
-    相機時，同一顆 granter token 對所有相機都有效，未驗歸屬等於任一公開連結可讀取
-    該帳號其他相機的照片）。根目錄取自列表核心，與 /images 回給前端的路徑同源。
+    path 必須是本邀請相機自己的照片（2026-08-14 補洞：取圖用的 token 對所有相機都有效，
+    未驗歸屬等於任一公開連結可讀取其他相機的照片）。歸屬由 Camera Backend 依換機紀錄判斷，
+    與 /images 回給前端的清單同源：同一台機器裝在別台相機時拍的照片不算。
 
     thumbnail 由呼叫端決定（預設 true）：2026-08-14 產品決議——公開頁的相簿放大檢視
     顯示原圖。「不可下載」自此僅指不提供下載按鈕與批次取檔入口（UI 層），
@@ -246,15 +169,17 @@ async def get_public_nas_image(token: str, request: Request, db: Session = Depen
     if ".." in path or not nas_path_is_safe(path):
         raise HTTPException(403, "此連結無權存取該路徑")
 
-    belongs, decided = await _path_belongs_to_camera(inv.camera_id, cam_token, path)
-    if not decided:
-        # 查不出根目錄是後端/網路問題，不是越權；回 403 會讓前端誤判成「連結無效」
+    try:
+        image_url = await camera_photos.find_photo(cam_token, inv.camera_id, path)
+    except camera_photos.PhotosUnavailable:
+        # 清單讀不到是後端/網路問題，不是越權；回 403 會讓前端誤判成「連結無效」
         raise HTTPException(503, "暫時無法驗證圖片路徑，請稍後再試")
-    if not belongs:
+    if image_url is None:
         raise HTTPException(403, "此連結無權存取該路徑")
 
     thumb = request.query_params.get("thumbnail")
-    params = {"path": path, "thumbnail": "true" if thumb is None else thumb}
+    params = {"path": path, "thumbnail": "true" if thumb is None else thumb,
+              **camera_photos.signed_params(image_url)}
     limit = request.query_params.get("limit")
     if limit is not None:
         params["limit"] = limit
@@ -328,7 +253,7 @@ async def download_photo_archive(
 ):
     """串流回傳照片壓縮檔（不壓縮、邊抓邊送）。"""
     global _photo_archive_active
-    from routers.camera_media import camera_serial_for_archive, resolve_nas_token
+    from routers.camera_media import check_archive_camera, resolve_nas_token
     from services.camera_backend import get_allowed_camera_ids
     from services.billing_v2 import assert_camera_unlocked
     from services.photo_archive import ArchiveRangeError, parse_range, stream_zip
@@ -354,44 +279,27 @@ async def download_photo_archive(
     user = await run_in_threadpool(load_user)
 
     cam_token = await resolve_nas_token(db, user, camera_id, "photos.download")
-    serial = await camera_serial_for_archive(cam_token, camera_id)
-    if not serial:
-        raise HTTPException(404, detail={"code": "ARCHIVE_NO_SERIAL", "message": "找不到這台相機的照片資料夾"})
+    await check_archive_camera(cam_token, camera_id, days[0])
 
     if _photo_archive_active >= PHOTO_ARCHIVE_MAX_CONCURRENT:
         raise HTTPException(429, detail={"code": "ARCHIVE_BUSY", "message": "目前有其他人在打包下載，請稍後再試"})
 
-    base_path = f"/homes/firmness/{serial}"
     headers = {"Authorization": f"Bearer {cam_token}"}
     client = httpx.AsyncClient(timeout=30)
 
-    async def list_day(day: str) -> list[dict]:
-        # Camera Backend 一次最多回 30 筆，超過回空，要分頁
-        out: list[dict] = []
-        offset = 0
-        while True:
-            try:
-                r = await client.get(
-                    f"{CAMERA_BACKEND_URL}/api/camera/nas/images", headers=headers,
-                    params={"camera_id": camera_id, "folder_path": f"{base_path}/{day}", "limit": 30, "offset": offset},
-                )
-            except httpx.HTTPError:
-                break
-            if r.status_code != 200:
-                break
-            files = (r.json().get("data") or {}).get("files") or []
-            # 只收這台相機自己資料夾底下的路徑：後端回來的 path 不直接信任
-            out.extend(f for f in files if str(f.get("path", "")).startswith(f"{base_path}/"))
-            offset += len(files)
-            if len(files) < 30:
-                break
-        return out
+    async def list_day(day: str) -> list[dict] | None:
+        try:
+            files = await camera_photos.list_day(client, cam_token, camera_id, day)
+        except camera_photos.PhotosUnavailable:
+            return None   # 記進壓縮檔裡的失敗清單，不當成當天沒有照片
+        return [f for f in files if nas_path_is_safe(str(f.get("path") or ""))]
 
-    async def fetch_photo(path: str):
+    async def fetch_photo(photo: dict):
+        params = {"path": photo["path"], **camera_photos.signed_params(photo.get("image_url") or "")}
         for _ in range(2):
             try:
                 r = await client.get(
-                    f"{CAMERA_BACKEND_URL}/api/camera/nas/image", headers=headers, params={"path": path},
+                    f"{CAMERA_BACKEND_URL}/api/camera/nas/image", headers=headers, params=params,
                 )
                 if r.status_code == 200 and r.content:
                     return r.content
@@ -410,7 +318,7 @@ async def download_photo_archive(
             await client.aclose()
 
     await run_in_threadpool(db.close)   # 打包可能要幾分鐘，期間不佔用資料庫連線
-    filename = f"photos_{serial}_{days[0]}_{days[-1]}.zip" if days[0] != days[-1] else f"photos_{serial}_{days[0]}.zip"
+    filename = f"photos_camera{camera_id}_{days[0]}_{days[-1]}.zip" if days[0] != days[-1] else f"photos_camera{camera_id}_{days[0]}.zip"
     return StreamingResponse(
         body(), media_type="application/zip",
         headers={

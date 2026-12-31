@@ -653,6 +653,7 @@ async def line_webhook(request: Request, db: Session = Depends(get_db)):
 async def line_snapshot(camera_id: int, t: int, sig: str, db: Session = Depends(get_db)):
     """LINE 用的臨時公開圖片端點（5 分鐘有效）"""
     import time
+    from services import camera_photos
     if abs(time.time() - t) > 300:
         raise HTTPException(400, "Token expired")
     expected = hashlib.md5(f"{camera_id}:{t}:{LINE_CHANNEL_SECRET}".encode()).hexdigest()[:12]
@@ -671,8 +672,10 @@ async def line_snapshot(camera_id: int, t: int, sig: str, db: Session = Depends(
     cam_token = tok_r.json().get("access_token", "") if tok_r.is_success else ""
 
     async with httpx.AsyncClient(timeout=20) as c:
-        r = await c.get(f"{CAMERA_BACKEND_URL}/api/camera/nas/images?camera_id={camera_id}&limit=1&offset=0",
-                        headers={"Authorization": f"Bearer {cam_token}"})
+        try:
+            r = await camera_photos.get_photos(c, cam_token, camera_id, limit=1)
+        except camera_photos.PhotosUnavailable:
+            raise HTTPException(503, "暫時讀不到照片")
     if not r.is_success:
         raise HTTPException(404, "No image")
     files = r.json().get("data", {}).get("files", [])

@@ -96,13 +96,14 @@ def _zip_info(day: str, name: str) -> zipfile.ZipInfo:
 
 async def stream_zip(
     days: list[str],
-    list_day: Callable[[str], Awaitable[list[dict]]],
-    fetch_photo: Callable[[str], Awaitable[Optional[bytes]]],
+    list_day: Callable[[str], Awaitable[Optional[list[dict]]]],
+    fetch_photo: Callable[[dict], Awaitable[Optional[bytes]]],
 ) -> AsyncIterator[bytes]:
     """逐日列出照片、分批抓回來寫進 zip，每批寫完就把位元組交出去。
 
-    - list_day(day) 回傳 [{"name": …, "path": …}, …]；列不出來就回空清單。
-    - fetch_photo(path) 回傳照片內容；抓不到回 None，該張記進壓縮檔裡的「下載失敗清單.txt」，不中斷整包。
+    - list_day(day) 回傳 [{"name": …, "path": …}, …]；清單讀不到回 None，整天記進失敗清單。
+    - fetch_photo(photo) 收清單裡的那一筆，回傳照片內容；抓不到回 None，該張記進壓縮檔裡的
+      「下載失敗清單.txt」，不中斷整包。
     """
     sink = _Sink()
     zf = zipfile.ZipFile(sink, "w", zipfile.ZIP_STORED, allowZip64=True)
@@ -110,11 +111,15 @@ async def stream_zip(
     written = 0
     try:
         for day in days:
-            files = sorted(await list_day(day), key=lambda f: str(f.get("name", "")))
+            listed = await list_day(day)
+            if listed is None:
+                failed.append(f"{day}（整天的照片清單讀不到）")
+                continue
+            files = sorted(listed, key=lambda f: str(f.get("name", "")))
             seen: set[str] = set()
             for i in range(0, len(files), FETCH_CONCURRENCY):
                 batch = [f for f in files[i:i + FETCH_CONCURRENCY] if f.get("path")]
-                datas = await asyncio.gather(*[fetch_photo(f["path"]) for f in batch])
+                datas = await asyncio.gather(*[fetch_photo(f) for f in batch])
                 for f, data in zip(batch, datas):
                     name = _safe_name(f.get("name") or f["path"])
                     if name in seen:

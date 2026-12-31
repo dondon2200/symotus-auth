@@ -46,8 +46,8 @@ def _collect(days, listing, photos):
     async def list_day(day):
         return listing.get(day, [])
 
-    async def fetch_photo(path):
-        return photos.get(path)
+    async def fetch_photo(photo):
+        return photos.get(photo["path"])
 
     async def run():
         return [c async for c in stream_zip(days, list_day, fetch_photo)]
@@ -86,6 +86,12 @@ def test_抓不到的照片記進失敗清單_不中斷整包():
     _, zf = _collect(["2026-11-24"], listing, {"/h/S/2026-11-24/a.jpg": b"A"})
     assert zf.namelist() == ["2026-11-24/a.jpg", FAILED_LIST_NAME]
     assert "2026-11-24/b.jpg" in zf.read(FAILED_LIST_NAME).decode("utf-8")
+
+
+def test_清單讀不到的日子記進失敗清單_不當成沒有照片():
+    _, zf = _collect(["2026-11-24"], {"2026-11-24": None}, {})
+    assert zf.namelist() == [FAILED_LIST_NAME]
+    assert "2026-11-24" in zf.read(FAILED_LIST_NAME).decode("utf-8")
 
 
 def test_沒有照片時壓縮檔裡放一份說明():
@@ -171,8 +177,6 @@ class FakeRequest:
 def no_network(monkeypatch):
     async def _tok(user): return "tok"
     monkeypatch.setattr(camera_backend, "get_camera_backend_token", _tok)
-    async def _serial(tok, cid): return "SN1"
-    monkeypatch.setattr(camera_media, "camera_serial_for_archive", _serial)
 
     class _Resp:
         status_code = 200

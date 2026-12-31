@@ -320,8 +320,8 @@ def test_nas_image_uses_platform(env, monkeypatch):
     s, owner = env["s"], env["owner"]
 
     async def fake_resolve(db, serial):
-        return CAM
-    monkeypatch.setattr(camera_media, "resolve_serial", fake_resolve)
+        return [CAM]
+    monkeypatch.setattr(camera_media, "resolve_serial_cameras", fake_resolve)
 
     async def fake_stream(url, *, headers, params):
         CALLS.append(("GET", url, headers["Authorization"]))

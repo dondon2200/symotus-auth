@@ -27,14 +27,14 @@ logger = logging.getLogger(__name__)
 
 SERIAL_CACHE_TTL = 300
 SERIAL_MISS_RETRY = 30     # 新相機剛建立時，查不到的序號最多每 30 秒重抓一次
-_serial_cache: dict = {"map": {}, "at": 0.0, "tried": 0.0}
+_serial_cache: dict = {"map": {}, "past": {}, "at": 0.0, "tried": 0.0}   # past：序號 → 曾用過這台機器的相機
 _refresh_lock: Optional[asyncio.Lock] = None   # 延後建立，避免綁到別的 event loop
 _refresh_lock_loop = None
 _PATH_RE = re.compile(r"^/homes/firmness/([^/]+)/")
 
 
 def invalidate_serial_cache() -> None:
-    _serial_cache["map"], _serial_cache["at"], _serial_cache["tried"] = {}, 0.0, 0.0
+    _serial_cache.update({"map": {}, "past": {}, "at": 0.0, "tried": 0.0})
 
 
 def allowed_camera_ids(db: Session, user: User) -> Optional[list]:
@@ -107,7 +107,12 @@ async def _refresh_serial_cache() -> None:
     if not cams:                              # 失敗或空清單：不覆蓋既有快取
         return
     new_map: dict = {}
+    past: dict = {}
     for c in cams:
+        for h in c.get("serial_history") or []:
+            old = str((h or {}).get("serial") or "").strip()
+            if old and c.get("id") is not None and int(c["id"]) not in past.setdefault(old, []):
+                past[old].append(int(c["id"]))
         if not c.get("device_serial_id") or c.get("id") is None:
             continue
         s, cid = str(c["device_serial_id"]).strip(), int(c["id"])
@@ -115,7 +120,7 @@ async def _refresh_serial_cache() -> None:
             logger.warning("scope: 序號 %s 對到多台相機（%s、%s），取先出現者", s, new_map[s], cid)
             continue
         new_map[s] = cid
-    _serial_cache["map"] = new_map
+    _serial_cache["map"], _serial_cache["past"] = new_map, past
     _serial_cache["at"] = time.time()
 
 
@@ -137,7 +142,7 @@ def _needs_refresh(db: Session, serial: str) -> bool:
         return False
     if now - _serial_cache["at"] > SERIAL_CACHE_TTL:
         return True
-    return serial_to_camera_id(db, serial) is None
+    return serial_to_camera_id(db, serial) is None and serial not in _serial_cache["past"]
 
 
 async def resolve_serial(db: Session, serial: str) -> Optional[int]:
@@ -148,6 +153,13 @@ async def resolve_serial(db: Session, serial: str) -> Optional[int]:
             if await run_in_threadpool(_needs_refresh, db, serial):
                 await _refresh_serial_cache()
     return await run_in_threadpool(serial_to_camera_id, db, serial)
+
+
+async def resolve_serial_cameras(db: Session, serial: str) -> list:
+    """用過這台機器的所有相機：現任在前，其餘依換機紀錄。照片屬於哪一台由呼叫端再判斷。"""
+    current = await resolve_serial(db, serial)
+    past = _serial_cache["past"].get((serial or "").strip(), [])
+    return ([] if current is None else [current]) + [c for c in past if c != current]
 
 
 async def platform_camera_token(db: Session) -> str:
