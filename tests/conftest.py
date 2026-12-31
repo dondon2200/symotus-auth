@@ -25,7 +25,7 @@ from models import (
     BillingPlanV2, BillingSubscriptionV2, BillingBill, BillingPaymentReport,
     BillingPaymentReportBill, BillingPaymentReceipt, BillingSetting,
     TimelapsJob, UserLineAccount, LineBindCode, LineBindSession, Organization, OrgJobRole, OrgJobRoleAction, JobRolePermission,
-    CameraOwnership, CameraGrant, GuestGrant, ResellerCustomer, CameraNotifyPref,
+    CameraOwnership, CameraGrant, GuestGrant, ResellerCustomer, CameraNotifyPref, CameraServiceHold,
 )
 from auth import hash_password, create_access_token
 from permissions.writes import ensure_org
@@ -40,7 +40,7 @@ _TABLES = [
     TimelapsJob.__table__, UserLineAccount.__table__, LineBindCode.__table__, LineBindSession.__table__,
     Organization.__table__, OrgJobRole.__table__, OrgJobRoleAction.__table__, JobRolePermission.__table__,
     CameraOwnership.__table__, CameraGrant.__table__, GuestGrant.__table__, ResellerCustomer.__table__,
-    CameraNotifyPref.__table__,
+    CameraNotifyPref.__table__, CameraServiceHold.__table__,
 ]
 
 
@@ -54,6 +54,25 @@ def _reset_billing_lock_cache():
     yield
     invalidate_lock_cache()
     _invalidate_org_roles()
+
+
+@pytest.fixture(autouse=True)
+def hold_calls(monkeypatch):
+    """攔下所有送往 Camera Backend 的停拍／恢復，回傳紀錄；`hold_calls.error` 設成 ERR_* 可模擬失敗。"""
+    from services import service_hold
+
+    class Calls(list):
+        error = None
+
+    calls = Calls()
+
+    async def fake_put(camera_id, subscription_id, hold, restore_ftp_server):
+        calls.append((camera_id, hold) if restore_ftp_server is None else (camera_id, hold, restore_ftp_server))
+        return calls.error
+
+    monkeypatch.setattr(service_hold, "_put", fake_put)
+    service_hold._locks.clear()
+    return calls
 
 
 @pytest.fixture()

@@ -15,7 +15,7 @@ from datetime import date, datetime, timedelta
 from typing import Literal, Optional
 
 import httpx
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -29,6 +29,7 @@ from models import (
     BillingBill, BillingPaymentReceipt, BillingPaymentReport, BillingPaymentReportBill,
     BillingPlanV2, BillingSetting, BillingSubscriptionV2, CameraOwnership, User,
 )
+from services import service_hold
 from services.billing_dates import (
     due_date_of, has_term, next_bill_date_after, overdue_days, taipei_date_to_utc_naive, taipei_today, term_end_of, valid_combo,
 )
@@ -119,9 +120,10 @@ def _plan_out(p: BillingPlanV2) -> dict:
 
 
 def _sub_out(db: Session, s: BillingSubscriptionV2, today: date, names: Optional[dict] = None,
-             lock_map: Optional[dict] = None) -> dict:
+             lock_map: Optional[dict] = None, holds: Optional[dict] = None) -> dict:
     names = names if names is not None else _user_names(db, [s.customer_id])
     lock_map = lock_map if lock_map is not None else get_lock_map(db)
+    holds = holds if holds is not None else service_hold.hold_map(db)
     unpaid = db.query(BillingBill).filter(
         BillingBill.subscription_id == s.id, BillingBill.status == "unpaid").all()
     overdue = [b for b in unpaid if today > b.due_date]
@@ -162,6 +164,7 @@ def _sub_out(db: Session, s: BillingSubscriptionV2, today: date, names: Optional
         "end_reason": s.end_reason,
         "lock_released_at": _utc_iso(s.lock_released_at),
         "locked": lock["state"] if is_latest_lock else None,
+        "service_hold": holds.get(s.id),   # 停拍要求與是否送達；None＝這份訂閱沒停拍過
         "next_bill_date": _iso(next_bill),
         "unpaid_count": len(unpaid),
         "unpaid_total": sum(b.amount for b in unpaid),
@@ -193,6 +196,7 @@ def _maybe_resume(db: Session, sub_ids, today: date, actor: User) -> list[int]:
             continue
         sub.status = "active"
         sub.suspended_at = None
+        service_hold.request_release(db, sub)
         log_action(db, actor, "billing.subscription.resume", "billing_subscription", sid, "after payment")
         resumed.append(sid)
     return resumed
@@ -439,7 +443,8 @@ def list_subscriptions(
     today = taipei_today()
     names = _user_names(db, [s.customer_id for s in subs])
     lock_map = get_lock_map(db)
-    return [_sub_out(db, s, today, names, lock_map) for s in subs]
+    holds = service_hold.hold_map(db)
+    return [_sub_out(db, s, today, names, lock_map, holds) for s in subs]
 
 
 @router.get("/admin/subscriptions/{sub_id}")
@@ -499,6 +504,7 @@ async def create_subscriptions(body: SubscriptionIn, db: Session = Depends(get_d
         except IntegrityError:
             db.rollback()
             return {"camera_id": cid, "ok": False, "error": "這台相機已有生效中的訂閱"}
+        service_hold.request_release(db, sub)   # 新訂閱會立即解鎖，舊訂閱留下的停拍一併放開
         log_action(db, me, "billing.subscription.create", "billing_subscription", sub.id,
                    f"camera={cid} customer={customer.id} plan={plan.id} price={sub.price} start={sub.start_date}")
         if sub.one_time_fee:
@@ -537,6 +543,7 @@ async def create_subscriptions(body: SubscriptionIn, db: Session = Depends(get_d
             continue
         name, serial = await _resolve_camera(cid)
         results.append(await run_in_threadpool(create_one, cid, name, serial))
+        await service_hold.deliver(cid)   # 沒有要放開的停拍就不會連外
     invalidate_lock_cache()
     return {"results": results}
 
@@ -555,7 +562,10 @@ def _suspend(db: Session, sub_id: int, me: User, snapshot: tuple) -> BillingSubs
     s.status = "suspended"
     s.suspended_at = datetime.utcnow()
     _fill_snapshot(s, snapshot)
-    log_action(db, me, "billing.subscription.suspend", "billing_subscription", s.id, f"camera={s.camera_id}")
+    if service_hold.HOLD_ON_SUSPEND:
+        service_hold.request_hold(db, s)
+    log_action(db, me, "billing.subscription.suspend", "billing_subscription", s.id,
+               f"camera={s.camera_id} stop_capture={service_hold.HOLD_ON_SUSPEND}")
     db.commit()
     invalidate_lock_cache()
     return s
@@ -590,24 +600,74 @@ def _end_sub(db: Session, sub_id: int, body: EndIn, me: User, snapshot: tuple) -
     return s
 
 
+def _camera_of(db: Session, sub_id: int) -> int:
+    row = db.query(BillingSubscriptionV2.camera_id).filter(BillingSubscriptionV2.id == sub_id).first()
+    if not row:
+        raise HTTPException(404, "訂閱不存在")
+    return row.camera_id
+
+
+async def _deliver_and_out(db: Session, sub_id: int, camera_id: int, restore_ftp_server: Optional[str] = None) -> dict:
+    """訂閱狀態已存好才送停拍／恢復：送不到也不影響訂閱，背景工作會補送，結果看回應的 service_hold。"""
+    await service_hold.deliver(camera_id, restore_ftp_server)
+    return await run_in_threadpool(lambda: _sub_out(
+        db, db.query(BillingSubscriptionV2).filter(BillingSubscriptionV2.id == sub_id).first(), taipei_today()))
+
+
 @router.post("/admin/subscriptions/{sub_id}/suspend")
 async def suspend_subscription(sub_id: int, db: Session = Depends(get_db), me: User = Depends(ADMIN)):
     snapshot = await _missing_snapshot(db, sub_id)
-    return await run_in_threadpool(
-        lambda: _sub_out(db, _suspend(db, sub_id, me, snapshot), taipei_today()))
+    camera_id = await run_in_threadpool(lambda: _suspend(db, sub_id, me, snapshot).camera_id)
+    await run_in_threadpool(db.commit)   # 上一行讀欄位又開了交易；連外期間不佔資料庫連線
+    return await _deliver_and_out(db, sub_id, camera_id)
 
 
 @router.post("/admin/subscriptions/{sub_id}/resume")
-def resume_subscription(sub_id: int, db: Session = Depends(get_db), me: User = Depends(ADMIN)):
-    s = _load_sub_for_update(db, sub_id)
-    if s.status != "suspended":
-        raise HTTPException(409, f"目前狀態為 {s.status}，無法恢復")
-    s.status = "active"
-    s.suspended_at = None
-    log_action(db, me, "billing.subscription.resume", "billing_subscription", s.id, f"camera={s.camera_id}")
-    db.commit()
-    advance_one(db, s)
-    return _sub_out(db, s, taipei_today())
+async def resume_subscription(sub_id: int, db: Session = Depends(get_db), me: User = Depends(ADMIN)):
+    def resume() -> int:
+        s = _load_sub_for_update(db, sub_id)
+        if s.status != "suspended":
+            raise HTTPException(409, f"目前狀態為 {s.status}，無法恢復")
+        s.status = "active"
+        s.suspended_at = None
+        service_hold.request_release(db, s)
+        log_action(db, me, "billing.subscription.resume", "billing_subscription", s.id, f"camera={s.camera_id}")
+        db.commit()
+        camera_id = s.camera_id
+        advance_one(db, s)
+        return camera_id
+
+    return await _deliver_and_out(db, sub_id, await run_in_threadpool(resume))
+
+
+class ServiceHoldRetryIn(BaseModel):
+    # 恢復時 Camera Backend 查不到原 FTP 位址才需要帶；只轉送、不保存
+    restore_ftp_server: Optional[str] = Field(default=None, max_length=255, pattern=r"^[A-Za-z0-9._:\-]+$")
+
+
+@router.get("/admin/subscriptions/{sub_id}/service-hold")
+async def service_hold_status(sub_id: int, db: Session = Depends(get_db), _: User = Depends(ADMIN)):
+    """相機實際收到停拍／恢復了沒（即時問 Camera Backend）；讀不到時 device 為 null。"""
+    camera_id = await run_in_threadpool(_camera_of, db, sub_id)
+    await run_in_threadpool(db.commit)
+    return {"device": await service_hold.device_status(camera_id)}
+
+
+@router.post("/admin/subscriptions/{sub_id}/service-hold")
+async def retry_service_hold(sub_id: int, body: ServiceHoldRetryIn, db: Session = Depends(get_db),
+                             me: User = Depends(ADMIN)):
+    """立即重送停拍或恢復；對升級前就已暫停、還沒停拍的訂閱，等於現在停拍。"""
+    def request() -> int:
+        s = _load_sub_for_update(db, sub_id)
+        if not service_hold.request_again(db, s):
+            raise HTTPException(409, "這份訂閱沒有需要送出的停拍或恢復")
+        log_action(db, me, "billing.subscription.service_hold", "billing_subscription", s.id,
+                   f"camera={s.camera_id} ftp_provided={bool(body.restore_ftp_server)}")
+        camera_id = s.camera_id
+        db.commit()
+        return camera_id
+
+    return await _deliver_and_out(db, sub_id, await run_in_threadpool(request), body.restore_ftp_server)
 
 
 @router.post("/admin/subscriptions/{sub_id}/end")
@@ -636,18 +696,23 @@ def schedule_cancel(sub_id: int, body: ScheduleCancelIn, db: Session = Depends(g
 
 
 @router.post("/admin/subscriptions/{sub_id}/release-lock")
-def release_lock(sub_id: int, db: Session = Depends(get_db), me: User = Depends(ADMIN)):
+async def release_lock(sub_id: int, db: Session = Depends(get_db), me: User = Depends(ADMIN)):
     """已結束的訂閱解除鎖定：相機回到未納管，不計費、所有人照常使用（spec §6.3）。"""
-    s = _load_sub_for_update(db, sub_id)
-    if s.status != "ended":
-        raise HTTPException(409, "只有已結束的訂閱可以解除鎖定")
-    if s.lock_released_at is None:
-        s.lock_released_at = datetime.utcnow()
-        log_action(db, me, "billing.subscription.release_lock", "billing_subscription", s.id,
-                   f"camera={s.camera_id}")
+    def release() -> int:
+        s = _load_sub_for_update(db, sub_id)
+        if s.status != "ended":
+            raise HTTPException(409, "只有已結束的訂閱可以解除鎖定")
+        camera_id = s.camera_id
+        if s.lock_released_at is None:
+            s.lock_released_at = datetime.utcnow()
+            service_hold.request_release(db, s)
+            log_action(db, me, "billing.subscription.release_lock", "billing_subscription", s.id,
+                       f"camera={camera_id}")
         db.commit()
-    invalidate_lock_cache()
-    return _sub_out(db, s, taipei_today())
+        invalidate_lock_cache()
+        return camera_id
+
+    return await _deliver_and_out(db, sub_id, await run_in_threadpool(release))
 
 
 # ── 帳單 ──────────────────────────────────────────────────────────────
@@ -710,7 +775,7 @@ def _lock_bills(db: Session, ids) -> dict[int, BillingBill]:
 
 
 @router.post("/admin/bills/mark-paid")
-def mark_paid(body: MarkPaidIn, db: Session = Depends(get_db), me: User = Depends(ADMIN)):
+def mark_paid(body: MarkPaidIn, background: BackgroundTasks, db: Session = Depends(get_db), me: User = Depends(ADMIN)):
     """直接標記收款（沒有付款回報時用）。在 pending 回報中的帳單一律 409，避免同一筆錢記兩次。"""
     today = taipei_today()
     if body.paid_on > today:
@@ -735,6 +800,7 @@ def mark_paid(body: MarkPaidIn, db: Session = Depends(get_db), me: User = Depend
         if body.resume_subscriptions else []
     db.commit()
     invalidate_lock_cache()
+    background.add_task(service_hold.deliver_due)
     return {"paid": len(bills), "resumed": resumed}
 
 
@@ -839,7 +905,7 @@ def overdue_list(db: Session = Depends(get_db), _: User = Depends(ADMIN)):
 
 
 @router.post("/admin/overdue/apply")
-async def overdue_apply(body: OverdueApplyIn, db: Session = Depends(get_db), me: User = Depends(ADMIN)):
+async def overdue_apply(body: OverdueApplyIn, background: BackgroundTasks, db: Session = Depends(get_db), me: User = Depends(ADMIN)):
     """逐筆執行、逐筆回結果：部分失敗不可整體顯示成功（spec §9.3）。"""
     results = []
     for a in body.actions:
@@ -859,6 +925,7 @@ async def overdue_apply(body: OverdueApplyIn, db: Session = Depends(get_db), me:
             detail = e.detail if isinstance(e.detail, str) else str(e.detail)
             results.append({"subscription_id": a.subscription_id, "ok": False, "action": a.action,
                             "error": detail})
+    background.add_task(service_hold.deliver_due)
     return {"results": results}
 
 
@@ -1108,7 +1175,8 @@ def admin_receipt(report_id: int, db: Session = Depends(get_db), _: User = Depen
 
 
 @router.post("/admin/payment-reports/{report_id}/confirm")
-def confirm_report(report_id: int, body: ConfirmIn, db: Session = Depends(get_db), me: User = Depends(ADMIN)):
+def confirm_report(report_id: int, body: ConfirmIn, background: BackgroundTasks,
+                   db: Session = Depends(get_db), me: User = Depends(ADMIN)):
     r = db.query(BillingPaymentReport).filter(BillingPaymentReport.id == report_id).with_for_update().first()
     if not r:
         raise HTTPException(404, "回報不存在")
@@ -1146,6 +1214,7 @@ def confirm_report(report_id: int, body: ConfirmIn, db: Session = Depends(get_db
         if body.resume_subscriptions else []
     db.commit()
     invalidate_lock_cache()
+    background.add_task(service_hold.deliver_due)
     out = _report_out(db, r, today)
     out["resumed"] = resumed
     return out
@@ -1179,6 +1248,7 @@ def my_subscriptions(db: Session = Depends(get_db), me: User = Depends(get_curre
         BillingPlanV2.id.in_({s.plan_id for s in subs} or {0})).all()}
     for s, row in zip(subs, out):
         row.pop("note", None)   # 內部備註不給付款人看
+        row.pop("service_hold", None)   # 停拍送達狀態是內部維運資訊
         # 方案內容不快照：方案調整說明時客戶看到最新的（停用的方案照樣回）
         row["plan_features"] = _features(plans[s.plan_id].features) if s.plan_id in plans else []
     return out

@@ -8,8 +8,8 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from models import (CameraAccess, CameraGrant, CameraNotifyPref, CameraOwnership, GuestGrant, Organization,
-                    ResellerCustomer, User)
+from models import (CameraAccess, CameraGrant, CameraNotifyPref, CameraOwnership, CameraServiceHold, GuestGrant,
+                    Organization, ResellerCustomer, User)
 from permissions.catalog import (DEFAULT_ROLE_FOR_TIER, GUEST_MAX_LEVEL, JOB_ROLE_TIER, LEVEL_ORDER, TIERS, cap_level)
 
 ADMIN_ORG_NAME = "Symotus"
@@ -243,5 +243,6 @@ def purge_camera(db: Session, camera_id: int, reason: str = "camera_deleted") ->
         revoke_guest(db, gg, reason)
         out["guests"] += 1
     db.query(CameraNotifyPref).filter(CameraNotifyPref.camera_id == camera_id).delete()
+    db.query(CameraServiceHold).filter(CameraServiceHold.camera_id == camera_id).delete()   # 相機已不在，不必再補送
     out["accesses"] = db.query(CameraAccess).filter(CameraAccess.camera_id == camera_id).delete()
     return out

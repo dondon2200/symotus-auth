@@ -445,6 +445,24 @@ class BillingSubscriptionV2(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
+class CameraServiceHold(Base):
+    """相機停拍、停上傳「想要的狀態」與有沒有送達 Camera Backend（services/service_hold.py）。
+
+    一台相機一列，跟著相機而不是跟著訂閱：結束後另開新訂閱時，要能放開舊訂閱留下的停拍。"""
+    __tablename__ = "camera_service_holds"
+
+    camera_id = Column(Integer, primary_key=True, autoincrement=False)
+    # 最後一次要求來自哪份訂閱，畫面依此決定顯示在哪一份上
+    subscription_id = Column(Integer, ForeignKey("billing_subscriptions_v2.id"), nullable=False)
+    hold = Column(Boolean, nullable=False)          # true＝停拍停上傳；false＝恢復
+    version = Column(Integer, nullable=False, default=1)   # 每次改要求就 +1，避免把舊要求的結果記到新要求上
+    requested_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    delivered_at = Column(DateTime, nullable=True)  # Camera Backend 收下的時間；NULL＝還沒送達
+    attempts = Column(Integer, nullable=False, default=0)
+    next_attempt_at = Column(DateTime, nullable=True)      # 下次補送時間；NULL＝不自動補送
+    last_error = Column(String(40), nullable=True)  # 錯誤代碼（service_hold.ERR_*）
+
+
 class BillingBill(Base):
     """一份訂閱的一期應繳款。
 

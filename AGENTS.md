@@ -20,6 +20,7 @@
 | 相機影像、照片打包 | `routers/camera_media.py`、`services/image_proxy.py`、`services/photo_archive.py` |
 | 組織、職務、授權管理 | `routers/orgs.py`、`permissions/org_roles.py` |
 | 計費 v2 | `routers/billing.py`、`services/billing_v2.py`、`services/billing_dates.py` |
+| 暫停訂閱的停拍／恢復 | `services/service_hold.py`（表 `camera_service_holds`、背景補送） |
 | LINE webhook、綁定 | `routers/line_webhook.py`、`routers/line_bind.py` |
 | 通知 | `routers/camera_notify.py`、`services/notify_prefs.py`、`services/camera_notifier.py`、`services/job_notifier.py`；背景推播用 `services/background.py` 的 `spawn` |
 | 縮時任務、影片分享 | `routers/jobs.py`、`routers/video_share.py`、`services/spark_jobs.py` |

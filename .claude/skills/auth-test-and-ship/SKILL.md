@@ -33,6 +33,6 @@ curl -s localhost:8001/health
 6. 失敗先看站台是否 502；復原方式見前端 repo 的 `fe-test-and-ship`。
 
 ## 部署後的背景工作
-- startup 會啟動三個背景 loop：`start_camera_notifier`（60 秒）、`start_billing_scheduler`（台北 00:10 與啟動時）、`start_job_sync_loop`（120 秒）；task 物件要存在模組層級變數，否則被 GC 後任務無聲消失（`main.py` 有註解）。
+- startup 會啟動四個背景 loop：`start_camera_notifier`（60 秒）、`start_billing_scheduler`（台北 00:10 與啟動時）、`start_job_sync_loop`（120 秒）、`start_service_hold_loop`（60 秒，停拍／恢復補送）；task 物件要存在模組層級變數，否則被 GC 後任務無聲消失（`main.py` 有註解）。
 - Google Drive 下載跑在 uvicorn 行程內，**每次部署都會把下載中任務打成 interrupted**（已知 P1），部署前看一下有沒有進行中的大任務。
 - 同機是正式 Camera Backend 共用主機，只碰 `symotus-edge/-auth/-auth-db`。

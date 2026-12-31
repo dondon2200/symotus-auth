@@ -5,6 +5,7 @@ Camera Backend 不管權限，只負責相機操作；權限在這裡判斷。
 import logging
 import re
 from datetime import datetime
+from urllib.parse import unquote
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -279,6 +280,11 @@ async def proxy_camera_api(
     先驗證權限，再轉發到 Camera Backend
     path 為空時轉發到 /api/cameras/{id} 本體（如更新相機名稱）。
     """
+
+    # 停拍／停上傳由計費決定（services/service_hold.py）。Camera Backend 只認平台 token，
+    # 不擋的話有「設定」權限的人就能自己解除。先解一次百分號編碼，避免用編碼繞過。
+    if "service-hold" in unquote(path).lower() and current_user.role != "symotus_admin":
+        raise HTTPException(403, "停拍狀態只有平台管理員可以查看或變更")
 
     def check_and_audit():
         require_perm(db, current_user, action_for_proxy(request.method, path), camera_id)

@@ -9,6 +9,7 @@ logger = logging.getLogger(__name__)
 
 _JOB_SYNC_TASK = None  # 縮時任務背景同步（services/job_notifier），同樣要持強引用
 _NOTIFIER_TASK = None  # 相機開機通知，同樣要持強引用
+_SERVICE_HOLD_TASK = None  # 停拍／恢復補送，同樣要持強引用
 _BILLING_TASK = None  # 模組層級，避免 asyncio.create_task 的回傳值被 GC 回收後任務無聲消失
 
 app = FastAPI(
@@ -95,6 +96,10 @@ async def startup():
     from services.billing_v2 import start_billing_scheduler
     global _BILLING_TASK
     _BILLING_TASK = asyncio.create_task(start_billing_scheduler())
+    # 暫停訂閱的停拍／恢復：Camera Backend 剛好連不上時由這裡補送
+    from services.service_hold import start_service_hold_loop
+    global _SERVICE_HOLD_TASK
+    _SERVICE_HOLD_TASK = asyncio.create_task(start_service_hold_loop())
     # 縮時任務背景同步：使用者不開任務頁也會轉態並收到 LINE 完成通知
     from services.job_notifier import start_job_sync_loop
     global _JOB_SYNC_TASK

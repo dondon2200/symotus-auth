@@ -17,7 +17,8 @@ description: 修改計費 v2（每台相機訂閱、週年帳單日、逾期處�
 3. 排程（每日台北 00:10 與啟動時）`advance_subscription` 補齊到今天為止的帳單；單次最多 `MAX_NEW_BILLS_PER_RUN = 24`，撞唯一鍵視為「別人已建」。不要移除上限。
 4. 付款：帳單列 `SELECT ... FOR UPDATE`；已在待審報告的帳單再報回 409 `BILL_IN_PENDING_REPORT`；憑證只收 jpg／png／pdf、2 MB，檢查檔頭不信副檔名；admin 可部分確認；回應含 `difference = amount − bills_total`。
 5. 鎖機：`assert_camera_unlocked` 回 403 `CAMERA_LOCKED`；`get_lock_map` 快取 10 秒；計費查詢本身失敗時 **fail-open**（記 log 放行，不因計費壞掉讓工地看不到畫面）。鎖定的相機只剩 admin 可進。
-6. 金額整數或 NUMERIC；百分比整數基點、`ROUND_HALF_UP`。
+6. 停拍（spec §6.6）：會讓相機**解鎖**的新路徑要在同一個交易呼叫 `service_hold.request_release(db, sub)`，commit 後用 `deliver`／`deliver_due` 送出；漏了相機會一直停著、照片補不回來。測試在 `tests/test_service_hold.py`，conftest 的 `hold_calls` 會攔下所有送出。
+7. 金額整數或 NUMERIC；百分比整數基點、`ROUND_HALF_UP`。
 
 ## 改完要過的測試
 - `tests/test_billing_v2_api.py`、`test_billing_v2_reports.py`、`test_billing_v2_schedule.py`、`test_billing_dates.py`。

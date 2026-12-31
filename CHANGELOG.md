@@ -6,7 +6,11 @@
 
 ## [Unreleased]
 
+### Added
+- **暫停訂閱時相機一併停拍、停上傳，恢復時一併恢復**（2026-12-31，`services/service_hold.py`、`routers/billing.py`）：新表 `camera_service_holds`（migration 0003）記錄想要的狀態，Camera Backend 連不上時由背景工作補送；新增 `GET/POST /billing/admin/subscriptions/{id}/service-hold`，訂閱回應多 `service_hold`。上線前就已暫停的訂閱不會自動停拍
+
 ### Security
+- 通用相機代理的 `service-hold` 只開放平台管理員，其他角色一律 403（2026-12-31）
 - Spark 回呼 `POST /jobs/gdrive/callback/{id}` 要帶簽章 ticket 或金鑰、`PUT /jobs/internal/{id}` 要帶 `CAMERA_SERVICE_KEY`，否則拒絕（2026-12-28）
 - 登入限流的用戶端 IP 改由代理鏈右邊往左判定，偽造 `X-Forwarded-For` 不再能取得新額度（`services/rate_limit.py`）
 - 相依套件升級，`pip-audit` 無已知弱點
